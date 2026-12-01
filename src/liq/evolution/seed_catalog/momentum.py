@@ -269,7 +269,7 @@ def build_stochastic_bullish_seed(
     if k_period <= 0 or d_period <= 0 or k_slowing <= 0:
         raise ValueError("stochastic periods must be positive")
 
-    params = {
+    params: dict[str, int | float] = {
         "k_period": int(k_period),
         "d_period": int(d_period),
         "k_slowing": int(k_slowing),
@@ -318,7 +318,7 @@ def build_stochastic_oversold_seed(
     if k_period <= 0 or d_period <= 0 or k_slowing <= 0:
         raise ValueError("stochastic periods must be positive")
 
-    params = {
+    params: dict[str, int | float] = {
         "k_period": int(k_period),
         "d_period": int(d_period),
         "k_slowing": int(k_slowing),
@@ -354,7 +354,7 @@ def build_stochrsi_bullish_seed(
     if rsi_period <= 0 or stoch_period <= 0 or k_period <= 0 or d_period <= 0:
         raise ValueError("stochrsi periods must be positive")
 
-    params = {
+    params: dict[str, int | float] = {
         "rsi_period": int(rsi_period),
         "stoch_period": int(stoch_period),
         "k_period": int(k_period),
@@ -405,7 +405,7 @@ def build_stochrsi_oversold_seed(
     if rsi_period <= 0 or stoch_period <= 0 or k_period <= 0 or d_period <= 0:
         raise ValueError("stochrsi periods must be positive")
 
-    params = {
+    params: dict[str, int | float] = {
         "rsi_period": int(rsi_period),
         "stoch_period": int(stoch_period),
         "k_period": int(k_period),

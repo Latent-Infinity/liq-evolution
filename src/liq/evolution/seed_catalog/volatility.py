@@ -64,7 +64,7 @@ def build_adx_trend_seed(
     high = _terminal(source_high)
     low = _terminal(source_low)
     close = _terminal(source_close)
-    params = {"period": int(period)}
+    params: dict[str, int | float] = {"period": int(period)}
 
     adx = ParameterizedNode(
         _resolve_primitive(registry, "ta_adx", seed="adx_trend"),

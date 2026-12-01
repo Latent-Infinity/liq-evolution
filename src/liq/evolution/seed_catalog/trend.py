@@ -267,7 +267,7 @@ def build_macd_bearish_seed(
         raise ValueError("fast_period must be smaller than slow_period")
 
     source_terminal = _terminal(source)
-    params = {
+    params: dict[str, int | float] = {
         "fast_period": int(fast_period),
         "slow_period": int(slow_period),
         "signal_period": int(signal_period),
@@ -311,7 +311,7 @@ def build_macd_bullish_seed(
         raise ValueError("fast_period must be smaller than slow_period")
 
     source_terminal = _terminal(source)
-    params = {
+    params: dict[str, int | float] = {
         "fast_period": int(fast_period),
         "slow_period": int(slow_period),
         "signal_period": int(signal_period),
