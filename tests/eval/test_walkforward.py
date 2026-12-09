@@ -56,20 +56,35 @@ def test_build_walk_forward_splits_anchored_regime() -> None:
 
     assert len(splits) == 3
     assert splits[0].train == slice(0, 4)
-    assert splits[0].validate == slice(5, 7)
-    assert splits[0].test == slice(8, 10)
+    assert splits[0].validate == slice(5, 8)
+    assert splits[0].test == slice(9, 11)
     assert splits[1].train == slice(0, 8)
-    assert splits[1].validate == slice(9, 11)
-    assert splits[1].test == slice(12, 14)
+    assert splits[1].validate == slice(9, 12)
+    assert splits[1].test == slice(13, 15)
     assert splits[2].train == slice(0, 12)
-    assert splits[2].validate == slice(13, 15)
-    assert splits[2].test == slice(16, 18)
+    assert splits[2].validate == slice(13, 16)
+    assert splits[2].test == slice(17, 19)
     assert isinstance(splits[0].validate, slice)
     assert isinstance(splits[0].train, slice)
     assert isinstance(splits[1].validate, slice)
     assert isinstance(splits[1].train, slice)
     assert splits[0].validate.start == splits[0].train.stop + splits[0].embargo_bars
     assert splits[1].validate.start == splits[1].train.stop + splits[1].embargo_bars
+
+
+@pytest.mark.parametrize("anchored", [False, True])
+def test_validation_tail_purge_can_leave_one_row(anchored: bool) -> None:
+    splits = build_walk_forward_splits(
+        _hours(datetime(2024, 1, 1, tzinfo=UTC), 32),
+        train_window=6,
+        validate_window=5,
+        test_window=5,
+        step_size=5,
+        anchored=anchored,
+        label_lookahead_bars=4,
+    )
+    assert splits[0].validate == slice(6, 7)
+    assert splits[0].test == slice(11, 12)
 
 
 def test_build_walk_forward_splits_with_shuffle_seed_is_deterministic() -> None:
@@ -227,8 +242,41 @@ def test_build_walk_forward_splits_large_step_has_single_fold() -> None:
 
     assert len(splits) == 1
     assert splits[0].train == slice(0, 4)
-    assert splits[0].validate == slice(4, 6)
-    assert splits[0].test == slice(6, 8)
+    assert splits[0].validate == slice(4, 7)
+    assert splits[0].test == slice(7, 9)
+
+
+@pytest.mark.parametrize("anchored", [False, True])
+@pytest.mark.parametrize(
+    ("lookahead", "embargo", "purge"),
+    [(0, 0, 0), (1, 0, 0), (3, 0, 0), (3, 2, 0), (2, 1, 2), (5, 3, 1)],
+)
+def test_build_walk_forward_splits_labels_mature_before_downstream(
+    anchored: bool, lookahead: int, embargo: int, purge: int
+) -> None:
+    timestamps = _hours(datetime(2024, 1, 1, tzinfo=UTC), 80)
+    splits = build_walk_forward_splits(
+        timestamps,
+        train_window=10,
+        validate_window=8,
+        test_window=6,
+        step_size=7,
+        anchored=anchored,
+        embargo_bars=embargo,
+        purge_bars=purge,
+        label_lookahead_bars=lookahead,
+    )
+
+    assert splits
+    for split in splits:
+        for upstream, downstream in (
+            (split.train, split.validate),
+            (split.validate, split.test),
+        ):
+            assert upstream.stop > upstream.start
+            # Last upstream label (index + lookahead) is available before downstream - embargo - purge.
+            assert upstream.stop - 1 + lookahead < downstream.start - embargo - purge
+        assert split.embargo_bars == embargo + purge
 
 
 def test_build_walk_forward_splits_anchored_shuffle_is_deterministic() -> None:

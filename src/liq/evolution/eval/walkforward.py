@@ -49,7 +49,8 @@ def build_walk_forward_splits(
             validate_window=validate_window,
             test_window=test_window,
             step_size=step_size,
-            embargo_bars=embargo_bars,
+            # Upstream has no purge parameter; purge widens the gap as in anchored mode.
+            embargo_bars=embargo_bars + purge_bars,
             label_lookahead_bars=label_lookahead_bars,
         )
         if shuffle_folds:
@@ -67,7 +68,7 @@ def build_walk_forward_splits(
     while True:
         train_stop = train_window + cursor
         validate_start = train_stop + embargo_bars + purge_bars
-        validate_stop = validate_start + max(1, validate_window - 1)
+        validate_stop = validate_start + validate_window
         test_start = validate_stop + embargo_bars + purge_bars
         test_stop = test_start + test_window
 
@@ -77,18 +78,18 @@ def build_walk_forward_splits(
         if test_stop + step_size >= n:
             break
 
-        if train_stop <= label_lookahead_bars:
-            raise ValueError("lookahead too large for train window")
-        if validate_stop <= train_stop:  # pragma: no cover
-            raise ValueError("lookahead too large for validate window")
-        if test_stop <= validate_stop:  # pragma: no cover
-            raise ValueError("lookahead too large for test window")
-
+        # Downstream windows keep nominal starts; each window's tail is purged so
+        # every label (index + lookahead) matures before the next window's embargo.
         train_stop = train_stop - label_lookahead_bars
         validate_stop = validate_stop - label_lookahead_bars
         test_stop = test_stop - label_lookahead_bars
-        validate_start = max(0, validate_start - label_lookahead_bars)
-        test_start = max(0, test_start - label_lookahead_bars)
+
+        if train_stop <= 0:
+            raise ValueError("lookahead too large for train window")
+        if validate_stop <= validate_start:
+            raise ValueError("lookahead too large for validate window")
+        if test_stop <= test_start:
+            raise ValueError("lookahead too large for test window")
 
         splits.append(
             WalkForwardSplit(
