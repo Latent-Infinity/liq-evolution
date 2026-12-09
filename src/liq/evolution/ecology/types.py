@@ -948,6 +948,10 @@ class SurrogateProvenance(_UtcTimestampMixin):
         indices = self.restart_indices
         if (
             not indices
+            or any(
+                isinstance(index, bool) or not isinstance(index, int)
+                for index in indices
+            )
             or indices[0] != 0
             or any(
                 later <= earlier
@@ -955,7 +959,8 @@ class SurrogateProvenance(_UtcTimestampMixin):
             )
         ):
             raise ValueError(
-                "restart_indices must begin at 0 and be strictly increasing"
+                "restart_indices must hold non-negative integers, begin at 0 "
+                "and be strictly increasing"
             )
         if self.null_replicates < 1:
             raise ValueError("null_replicates must be at least 1")

@@ -172,7 +172,7 @@ class ParallelEvaluator:
         evaluator: Evaluator,
     ) -> list[Any]:
         try:
-            import ray  # type: ignore[import-untyped]
+            import ray  # ty: ignore[import-not-found]  # optional; absent -> sequential fallback
         except Exception:
             # Keep behavior deterministic and safe in environments without ray.
             return self._evaluate_sequential(programs, context, evaluator)
