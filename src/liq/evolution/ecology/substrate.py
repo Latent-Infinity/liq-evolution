@@ -58,24 +58,59 @@ not look-ahead; only carrying it backward would be.
 from __future__ import annotations
 
 import hashlib
+import math
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from liq.evolution.ecology.errors import EcologyError
 from liq.evolution.ecology.features import FeatureSet
 from liq.evolution.ecology.logctx import SILENT, RunLog
+from liq.evolution.ecology.substrate_bindings import (
+    _check_binding,
+    _prefix,
+    _rehash_prefix,
+    _require,
+)
+from liq.evolution.ecology.substrate_state import (
+    BAR_FIELDS,
+    BarRecord,
+    DecisionSpan,
+    DigestPrefix,
+    Exclusion,
+    FeatureQueue,
+    FeatureSpec,
+    NextDecision,
+    RollingState,
+    SegmentBoundary,
+    SubstrateBinding,
+    SubstrateSnapshot,
+    SubstrateStateError,
+)
+from liq.evolution.ecology.substrate_validation import _validate_snapshot
+from liq.evolution.ecology.substrate_walk import RecordSink, SubstrateWalk, _Rolling
 from liq.evolution.ecology.types import (
     Bar,
     BarWindow,
     InstrumentId,
     SegmentRole,
     UtcTimestamp,
-    _UtcTimestampMixin,
 )
 
 __all__ = [
+    "RecordSink",
+    "SubstrateWalk",
+    "SubstrateStateError",
+    "NextDecision",
+    "DecisionSpan",
+    "SubstrateSnapshot",
+    "RollingState",
+    "FeatureQueue",
+    "DigestPrefix",
+    "SubstrateBinding",
+    "FeatureSpec",
     "BAR_FIELDS",
     "FEATURE_WARM_UP",
     "INCOMPLETE_BAR",
@@ -102,7 +137,7 @@ FEATURE_WARM_UP = "feature_warm_up"
 
 #: The fields a bar must carry to be complete. A record missing any of them
 #: describes a bar nobody saw.
-BAR_FIELDS = ("open", "high", "low", "close", "volume")
+
 
 #: How an instant is written into the records digest.
 _INSTANT_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -145,33 +180,6 @@ class SegmentNotScheduled(EcologyError):
     decision it took belongs to, and a decision point silently assigned to the
     nearest segment is how a held-out period acquires training decisions.
     """
-
-
-@dataclass(frozen=True)
-class SegmentBoundary(_UtcTimestampMixin):
-    """Where one walk-forward segment begins, and what it is used for.
-
-    Attributes:
-        starts_at: The first decision instant inside the segment (UTC). A
-            decision point at or after it, and before the next boundary, falls
-            in this segment.
-        segment_id: Identity the segment is recorded under.
-        segment_role: What the segment is used for.
-    """
-
-    starts_at: UtcTimestamp
-    segment_id: str
-    segment_role: SegmentRole
-
-    def __post_init__(self) -> None:
-        """Refuse a boundary that names no segment."""
-        self._normalize_timestamps("starts_at")
-        if not self.segment_id:
-            raise ValueError(
-                "a walk-forward boundary must name the segment it opens: a "
-                "decision point recorded under no identity cannot be attributed "
-                "to a training or a held-out period afterwards"
-            )
 
 
 @dataclass(frozen=True)
@@ -249,97 +257,6 @@ class SegmentSchedule:
                 f"{self.boundaries[0].starts_at.isoformat()}"
             )
         return found
-
-
-@dataclass(frozen=True)
-class BarRecord(_UtcTimestampMixin):
-    """One row as a source of bars offers it, before completeness is judged.
-
-    This is deliberately not a :class:`~liq.evolution.ecology.types.Bar`. A
-    ``Bar`` exists only for a bar that was complete, so a source that had to
-    produce one would have to decide what to do about a missing field before
-    anything could record the decision. A record carries the absence through to
-    where it is judged and reported.
-
-    Attributes:
-        instrument: The instrument the row describes.
-        period_start: Inclusive start of the row's period (UTC).
-        period_end: Exclusive end of the row's period (UTC); the instant the bar
-            would have become complete and readable.
-        open: First traded price in the period, or ``None`` where the source had
-            none.
-        high: Highest traded price, or ``None``.
-        low: Lowest traded price, or ``None``.
-        close: Last traded price, or ``None``.
-        volume: Traded volume, or ``None``.
-    """
-
-    instrument: InstrumentId
-    period_start: UtcTimestamp
-    period_end: UtcTimestamp
-    open: float | None
-    high: float | None
-    low: float | None
-    close: float | None
-    volume: float | None
-
-    def __post_init__(self) -> None:
-        self._normalize_timestamps("period_start", "period_end")
-
-    @property
-    def absent_fields(self) -> tuple[str, ...]:
-        """Which required fields the source had no value for."""
-        return tuple(name for name in BAR_FIELDS if getattr(self, name) is None)
-
-    def completed(self) -> Bar | None:
-        """The bar this row describes, or ``None`` where it was never complete."""
-        if (
-            self.open is None
-            or self.high is None
-            or self.low is None
-            or self.close is None
-            or self.volume is None
-        ):
-            return None
-        return Bar(
-            instrument=self.instrument,
-            period_start=self.period_start,
-            period_end=self.period_end,
-            open=self.open,
-            high=self.high,
-            low=self.low,
-            close=self.close,
-            volume=self.volume,
-        )
-
-
-@dataclass(frozen=True)
-class Exclusion(_UtcTimestampMixin):
-    """Something that was not computed, and why it was not.
-
-    An exclusion is an outcome and is reported as one. Nothing here is a
-    failure to be recovered from: a bar that was never complete and a feature
-    that is not yet warm are both ordinary, and the record exists so a run can
-    state how often each happened instead of a reader inferring it from gaps.
-
-    Attributes:
-        as_of: The decision instant the exclusion belongs to (UTC).
-        instrument: The instrument it concerns.
-        feature: The feature excluded, or ``None`` where the whole bar was.
-        reason: Stable machine-readable code, compared and counted rather than
-            read.
-        detail: What was missing, in words. Carries field and feature names
-            only — never a value, a payload or anything not safe to log.
-    """
-
-    as_of: UtcTimestamp
-    instrument: InstrumentId
-    feature: str | None
-    reason: str
-    detail: str
-
-    def __post_init__(self) -> None:
-        self._normalize_timestamps("as_of")
 
 
 class BroadcastFeatureView(Mapping[str, float]):
@@ -433,15 +350,6 @@ class SubstrateReport:
 
 
 @dataclass
-class _Rolling:
-    """One instrument's held bars and the values computed from them."""
-
-    bars: deque[Bar]
-    last_period_end: UtcTimestamp | None = None
-    computed: dict[str, deque[tuple[float, UtcTimestamp]]] = field(default_factory=dict)
-
-
-@dataclass
 class FeatureSubstrate:
     """Compute the configured features once per decision point and broadcast them.
 
@@ -493,6 +401,98 @@ class FeatureSubstrate:
         default_factory=hashlib.sha256, init=False, repr=False
     )
 
+    _generation: int = field(default=0, init=False, repr=False)
+
+    def start(self, *, binding: SubstrateBinding, sink: RecordSink) -> SubstrateWalk:
+        """Start an explicitly bound fresh walk, superseding an older valid view."""
+        _check_binding(self, binding)
+        return self._fresh(binding, sink)
+
+    def _fresh(
+        self, binding: SubstrateBinding | None, sink: RecordSink | None
+    ) -> SubstrateWalk:
+        self._exclusions = []
+        self._instruments = []
+        self._digest = hashlib.sha256()
+        self._generation += 1
+        return SubstrateWalk(self, self.records, binding, sink)
+
+    @classmethod
+    def restored(
+        cls,
+        saved: SubstrateSnapshot,
+        *,
+        records_tail: Iterable[BarRecord],
+        source_offset: int,
+        features: FeatureSet,
+        expected_binding: SubstrateBinding,
+        validated_prefix: DigestPrefix,
+        canonical_chunks: Iterable[bytes],
+        sink: RecordSink,
+        log: RunLog = SILENT,
+    ) -> SubstrateWalk:
+        """Install a validated frontier only after full committed-prefix reconstruction."""
+        _validate_snapshot(saved)
+        _prefix(validated_prefix)
+        _require(saved.binding == expected_binding, "Substrate binding mismatch")
+        _require(
+            type(source_offset) is int and source_offset == saved.raw_read_index,
+            "Source offset mismatch",
+        )
+        _require(saved.digest == validated_prefix, "Durable prefix projection mismatch")
+        saved = deepcopy(saved)
+        builder = cls(
+            records_tail,
+            features,
+            expected_binding.feature_schema_version,
+            None
+            if expected_binding.segments is None
+            else SegmentSchedule(expected_binding.segments),
+            expected_binding.window_carries_across_segments,
+            log,
+        )
+        _check_binding(builder, expected_binding)
+        digest = _rehash_prefix(canonical_chunks, validated_prefix)
+        walk = builder._fresh(expected_binding, sink)
+        builder._digest = digest
+        builder._exclusions = list(saved.exclusions)
+        builder._instruments = list(saved.instruments)
+        walk._raw_read_index = saved.raw_read_index
+        walk._records_count = saved.digest.records
+        walk._canonical_bytes = saved.digest.canonical_bytes
+        walk._next_decision_index = saved.next_decision_index
+        walk._last_yielded_as_of = saved.last_yielded_as_of
+        walk._last_hashed_as_of = saved.last_hashed_as_of
+        walk._source_eof = saved.source_eof
+        walk._pending_group = saved.pending_group
+        walk._lookahead = saved.lookahead
+        walk._last_read_as_of = (
+            saved.lookahead.period_end
+            if saved.lookahead is not None
+            else saved.pending_group[-1].period_end
+            if saved.pending_group
+            else saved.last_hashed_as_of
+        )
+        walk._held = {
+            r.instrument: _Rolling(
+                deque(r.bars, maxlen=features.maximum_lookback),
+                r.last_period_end,
+                {
+                    q.name: deque(
+                        q.values,
+                        maxlen=next(
+                            spec.availability_lag + 1
+                            for spec in expected_binding.features
+                            if spec.name == q.name
+                        ),
+                    )
+                    for q in r.computed
+                },
+            )
+            for r in saved.rolling
+        }
+        return walk
+
     @property
     def exclusions(self) -> tuple[Exclusion, ...]:
         """Everything the pass so far did not compute, in the order it happened."""
@@ -515,36 +515,48 @@ class FeatureSubstrate:
         )
 
     def windows(self) -> Iterator[BarWindow]:
-        """Yield each decision point in chronological order, exactly once."""
-        self._exclusions.clear()
-        self._instruments.clear()
-        self._digest = hashlib.sha256()
-        held: dict[InstrumentId, _Rolling] = {}
-        for as_of, group in _by_decision_point(self.records):
-            bars: dict[InstrumentId, Bar] = {}
-            views: dict[InstrumentId, BroadcastFeatureView] = {}
-            for record in group:
-                self._digest.update(_encode_record(record))
-                bar = record.completed()
-                if bar is None:
-                    self._exclude_bar(record)
-                    continue
-                if record.instrument not in self._instruments:
-                    self._instruments.append(record.instrument)
-                rolling = self._advance(held, bar)
-                bars[bar.instrument] = bar
-                views[bar.instrument] = self._broadcast(rolling, bar, as_of)
-            if not bars:
+        """Yield a fresh legacy pass; reset only on first iteration as before."""
+        yield from self._fresh(None, None).windows()
+
+    def _encoded_record(self, record: BarRecord) -> bytes:
+        """Supply the unchanged scientific encoding to the owned raw frontier."""
+        return _encode_record(record)
+
+    def _consume_group(
+        self, as_of: UtcTimestamp, group: tuple[BarRecord, ...], walk: SubstrateWalk
+    ) -> BarWindow:
+        """The shared legacy/continuation feature transition, in original row order."""
+        bars: dict[InstrumentId, Bar] = {}
+        views: dict[InstrumentId, BroadcastFeatureView] = {}
+        for record in group:
+            walk._hash(record)
+            bar = record.completed()
+            if bar is None:
+                self._exclude_bar(record)
                 continue
-            segment_id, segment_role = self._segment_at(as_of)
-            yield BarWindow(
-                as_of=as_of,
-                segment_id=segment_id,
-                segment_role=segment_role,
-                bars=MappingProxyType(bars),
-                features=MappingProxyType(views),
-                feature_schema_version=self.feature_schema_version,
-            )
+            if record.instrument not in self._instruments:
+                self._instruments.append(record.instrument)
+            rolling = self._advance(walk._held, bar)
+            bars[bar.instrument] = bar
+            views[bar.instrument] = self._broadcast(rolling, bar, as_of)
+            if walk._binding is not None:
+                _require(
+                    all(
+                        type(v) in (float, int) and math.isfinite(v)
+                        for values in rolling.computed.values()
+                        for v, _ in values
+                    ),
+                    "Nonfinite executable feature value",
+                )
+        segment_id, segment_role = self._segment_at(as_of)
+        return BarWindow(
+            as_of=as_of,
+            segment_id=segment_id,
+            segment_role=segment_role,
+            bars=MappingProxyType(bars),
+            features=MappingProxyType(views),
+            feature_schema_version=self.feature_schema_version,
+        )
 
     def _segment_at(self, as_of: UtcTimestamp) -> tuple[str, SegmentRole]:
         """Which walk-forward segment one decision point falls in.
@@ -661,17 +673,3 @@ def _encode_record(record: BarRecord) -> bytes:
         ),
     )
     return (",".join(fields) + "\n").encode("utf-8")
-
-
-def _by_decision_point(
-    records: Iterable[BarRecord],
-) -> Iterator[tuple[UtcTimestamp, Sequence[BarRecord]]]:
-    """Group consecutive rows by the instant their period ended."""
-    batch: list[BarRecord] = []
-    for record in records:
-        if batch and record.period_end != batch[0].period_end:
-            yield batch[0].period_end, tuple(batch)
-            batch = []
-        batch.append(record)
-    if batch:
-        yield batch[0].period_end, tuple(batch)

@@ -158,7 +158,10 @@ class IntentFormer(Protocol):
     it.
     """
 
-    agent_id: AgentId
+    @property
+    def agent_id(self) -> AgentId:
+        """Who this agent is; read-only, so frozen dataclasses satisfy it."""
+        ...
 
     def intend(self, window: BarWindow, instrument: InstrumentId) -> Intent:
         """Return what this agent wants to hold in ``instrument`` at ``window``."""

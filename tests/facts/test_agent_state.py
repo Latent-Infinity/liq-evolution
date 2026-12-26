@@ -44,7 +44,7 @@ the ones that need real tape live beside it, in the consumer.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import timedelta
 from types import MappingProxyType
 
@@ -56,6 +56,8 @@ from liq.evolution.ecology import (
     genome_schema,
     learning,
 )
+from liq.evolution.ecology.population_accounts import PopulationAccounts
+from liq.evolution.ecology.types import BarWindow
 
 #: Vocabulary the genes below belong to.
 GENE_SCHEMA_VERSION = genome_schema.SCHEMA_VERSION
@@ -200,7 +202,7 @@ def _population(state: agent.PopulationState) -> adapters.ArrayGenomePopulation:
     )
 
 
-def _decision_points() -> tuple[agent.BarWindow, ...]:
+def _decision_points() -> tuple[BarWindow, ...]:
     """The declared ramp's decision points, held so both walks get the same ones."""
     return tuple(
         adapters.NullBarSource(
@@ -244,7 +246,7 @@ class Did:
 
 def _walk(
     state: agent.PopulationState,
-    windows: tuple[agent.BarWindow, ...],
+    windows: tuple[BarWindow, ...],
     instrument: str,
     *,
     from_index: int = 0,
@@ -476,7 +478,7 @@ def test_snapshot_restore_preserves_behaviour() -> None:
 
 
 def _stepped(
-    state: agent.PopulationState, window: agent.BarWindow, instrument: str
+    state: agent.PopulationState, window: BarWindow, instrument: str
 ) -> agent.PopulationStep:
     """Answer one decision point the way `_walk` does, and stop before its outcome."""
     step = state.step(window, instrument)
@@ -484,6 +486,712 @@ def _stepped(
         state.hold(agent_id, wanted)
         state.record_outcome(agent_id, wanted)
     return step
+
+
+def test_pending_checkpoint_exposes_origin_revision_and_maturity_metadata() -> None:
+    """A stored reading names whose state formed it and when its outcome is due."""
+    from liq.evolution.ecology.agent_contracts import PendingReading, PopulationSnapshot
+
+    population_fields = {field.name for field in fields(PopulationSnapshot)}
+    pending_fields = {field.name for field in fields(PendingReading)}
+    assert "state_versions" in population_fields, (
+        "learned revisions must survive restoration"
+    )
+    assert {"state_versions", "origin_index", "matures_at_index"} <= pending_fields, (
+        "pending origin, exact learned revision and absolute maturity must be explicit"
+    )
+
+
+def test_rejected_learn_does_not_partially_write_before_an_unknown_key() -> None:
+    import pytest
+
+    live = _founded()
+    first = live.agent_ids()[0]
+    before = live.snapshot()
+    name, value = next(iter(live.learned_state(first).items()))
+    with pytest.raises(KeyError):
+        live.learn(first, {name: value + 1.0, "unknown-after-valid-key": 0.0})
+    assert live.snapshot() == before
+
+
+def test_explicit_learn_revision_advances_only_after_a_complete_mutation() -> None:
+    live = _founded()
+    first, second = live.agent_ids()
+    before = live.snapshot()
+    revisions = getattr(before, "state_versions", None)
+    assert revisions is not None, "complete snapshot requires learned-state revisions"
+    birth_contract = live.versions(first)
+    name, value = next(iter(live.learned_state(first).items()))
+    live.learn(first, {name: value + 0.5})
+    after = live.snapshot()
+    assert after.state_versions is not None
+    assert after.state_versions[first] == revisions[first] + 1
+    assert after.state_versions[second] == revisions[second]
+    assert live.versions(first) == birth_contract
+    live.learn(first, {})
+    assert live.snapshot() == after
+
+
+def _pending_checkpoint() -> agent.PopulationSnapshot:
+    """An otherwise valid complete checkpoint of pure learned-state metadata."""
+    from datetime import UTC, datetime
+
+    from liq.evolution.ecology.agent_contracts import PendingReading
+
+    live = _founded()
+    held = live.snapshot()
+    assert getattr(held, "state_versions", None) is not None
+    versions = dict.fromkeys(live.agent_ids(), 1)
+    pending = PendingReading(
+        as_of=datetime(2026, 1, 1, tzinfo=UTC),
+        readings=dict.fromkeys(live.agent_ids(), (0.0,) * len(live.feature_names)),
+        state_versions=versions,
+        origin_index=0,
+        matures_at_index=1,
+    )
+    return replace(
+        held, pending=pending, state_versions=versions, next_decision_index=1
+    )
+
+
+def test_pending_snapshot_cannot_be_changed_through_its_input_mapping() -> None:
+    from liq.evolution.ecology.agent_contracts import PendingReading
+
+    held = _pending_checkpoint()
+    assert held.pending is not None
+    supplied = dict(held.pending.readings)
+    pending = PendingReading(as_of=held.pending.as_of, readings=supplied)
+    first = held.agents[0].agent_id
+    original = supplied[first]
+    supplied[first] = ()
+    assert pending.readings[first] == original
+    assert isinstance(pending.readings, MappingProxyType)
+
+
+def test_complete_checkpoint_refuses_absent_revision_or_decision_metadata() -> None:
+    import pytest
+
+    held = _founded().snapshot()
+    assert getattr(held, "state_versions", None) is not None
+    for malformed in (
+        replace(held, state_versions=None),
+        replace(held, next_decision_index=None),
+    ):
+        with pytest.raises(ValueError, match="PROVENANCE"):
+            agent.PopulationState.restored(malformed)
+
+
+def test_pending_restore_checks_exact_revision_origin_and_maturity() -> None:
+    import pytest
+
+    held = _pending_checkpoint()
+    assert held.pending is not None
+    assert held.pending.state_versions is not None
+    assert agent.PopulationState.restored(held).snapshot() == held
+    first = held.agents[0].agent_id
+    for pending in (
+        replace(held.pending, state_versions=None),
+        replace(held.pending, state_versions={**held.pending.state_versions, first: 0}),
+        replace(
+            held.pending, state_versions={**held.pending.state_versions, first: True}
+        ),
+        replace(held.pending, origin_index=None),
+        replace(held.pending, origin_index=-1),
+        replace(held.pending, matures_at_index=2),
+    ):
+        with pytest.raises(ValueError, match="PROVENANCE"):
+            agent.PopulationState.restored(replace(held, pending=pending))
+
+
+def test_changed_originating_revision_refuses_observe_without_partial_update() -> None:
+    import pytest
+
+    held = _pending_checkpoint()
+    live = agent.PopulationState.restored(held)
+    first = live.agent_ids()[0]
+    name, value = next(iter(live.learned_state(first).items()))
+    live.learn(first, {name: value + 0.5})
+    before = live.snapshot()
+    assert held.pending is not None
+    with pytest.raises(ValueError, match="PROVENANCE"):
+        live.observe(
+            held.pending.as_of + timedelta(days=3), dict.fromkeys(live.agent_ids(), 0.0)
+        )
+    assert live.snapshot() == before
+
+
+def _lifetime_accounts() -> PopulationAccounts:
+    """Actual metadata-only admissions/departures with one closing and one closed account."""
+    from datetime import UTC, datetime
+
+    as_of = datetime(2026, 1, 1, tzinfo=UTC)
+    population = _founded()
+    owner = PopulationAccounts(
+        population,
+        instrument="state-only",
+        sizer=adapters.NullRiskSizer(),
+        simulator=adapters.NullExecutionSimulator(),
+        opening_equity=1.0,
+    )
+    owner.step.previous_close, owner.step.previous_as_of = 1.0, as_of
+    for account in owner._accounts.values():
+        account.opened_at(as_of)
+    first, second = population.agent_ids()
+    held = population.snapshot().agents[1]
+    population.admit(
+        agent.AgentBirth(
+            agent_id="departed",
+            genome=held.genome,
+            learned_state={},
+            feature_schema_version=held.feature_schema_version,
+            model_version=held.model_version,
+            born_at=as_of,
+        )
+    )
+    owner.open("departed", as_of=as_of)
+    population.retire("departed", died_at=as_of)
+    owner.close("departed", as_of=as_of)
+    owner._closing.remove("departed")
+    owner._closed_at["departed"] = as_of
+    owner._accounts["departed"].pending = None
+    population.retire(first, died_at=as_of)
+    owner.close(first, as_of=as_of)
+    assert population.agent_ids() == (second,)
+    return owner
+
+
+def test_account_restore_detaches_nonempty_open_history_and_refuses_bad_owner() -> None:
+    from datetime import UTC, datetime
+
+    import pytest
+
+    as_of = datetime(2026, 1, 1, tzinfo=UTC)
+    population = _founded()
+    owner = PopulationAccounts(
+        population,
+        instrument="state-only",
+        sizer=adapters.NullRiskSizer(),
+        simulator=adapters.NullExecutionSimulator(),
+        opening_equity=1.0,
+    )
+    owner.step.previous_close, owner.step.previous_as_of = 1.0, as_of
+    first = population.agent_ids()[0]
+    for account in owner._accounts.values():
+        account.opened_at(as_of)
+    snapshot = getattr(owner, "snapshot", None)
+    assert callable(snapshot), "accounts need a nonempty detached history boundary"
+    saved = snapshot()
+    restore = getattr(PopulationAccounts, "restored", None)
+    assert callable(restore), "accounts need detached validated restore"
+    restored = restore(
+        saved,
+        population=agent.PopulationState.restored(population.snapshot()),
+        sizer=owner.sizer,
+        simulator=owner.simulator,
+    )
+    assert len(restored._accounts[first].states) == 1
+    restored._accounts[first].states.clear()
+    assert len(saved.members[0].states) == 1 and len(owner._accounts[first].states) == 1
+    bad_member = replace(saved.members[0], agent_id="foreign-owner")
+    with pytest.raises(ValueError):
+        restore(
+            replace(saved, members=(bad_member, *saved.members[1:])),
+            population=agent.PopulationState.restored(population.snapshot()),
+            sizer=owner.sizer,
+            simulator=owner.simulator,
+        )
+    assert owner.snapshot() == saved
+
+
+def test_account_restore_refuses_scalars_or_instrument_diverging_from_publication() -> (
+    None
+):
+    import pytest
+
+    from liq.evolution.ecology.account_state import _EvaluationAccount
+
+    owner = _lifetime_accounts()
+    closed = owner._accounts["departed"]
+    saved = closed.snapshot()
+    assert saved.states
+    for bad in (
+        replace(saved, equity=saved.equity + 1.0),
+        replace(saved, held=saved.held + 0.5),
+        replace(saved, charged=saved.charged + 1.0),
+        replace(
+            saved,
+            states=(
+                *saved.states[:-1],
+                replace(
+                    saved.states[-1],
+                    exposures=MappingProxyType({"foreign-instrument": saved.held}),
+                ),
+            ),
+        ),
+    ):
+        with pytest.raises(ValueError):
+            _EvaluationAccount.restored(
+                bad,
+                agent=owner.member("departed"),
+                sizer=owner.sizer,
+                simulator=owner.simulator,
+            )
+    assert closed.snapshot() == saved
+
+
+def test_closed_account_publication_may_precede_its_shared_global_clock() -> None:
+    from liq.evolution.ecology.account_state import _EvaluationAccount
+    from liq.evolution.ecology.step import DecisionStep
+
+    owner = _lifetime_accounts()
+    saved = owner._accounts["departed"].snapshot()
+    assert saved.states
+    step = DecisionStep(1.0, saved.states[-1].as_of + timedelta(days=3))
+    saved = replace(saved, cursor=step.snapshot())
+    restored = _EvaluationAccount.restored(
+        saved,
+        agent=owner.member("departed"),
+        sizer=owner.sizer,
+        simulator=owner.simulator,
+        step=step,
+    )
+    assert restored.step.previous_as_of is not None
+    assert restored.states[-1].as_of < restored.step.previous_as_of
+    assert restored.snapshot() == saved
+
+
+def test_pending_account_target_requires_its_committed_origin_clock() -> None:
+    import pytest
+
+    from liq.evolution.ecology.account_state import _EvaluationAccount
+    from liq.evolution.ecology.checkpoint_state import DecisionCursor
+
+    owner = _lifetime_accounts()
+    first = next(identity for identity in owner._closing)
+    saved = owner._accounts[first].snapshot()
+    assert saved.pending is not None and saved.cursor.previous_as_of is not None
+    assert (
+        _EvaluationAccount.restored(
+            saved,
+            agent=owner.member(first),
+            sizer=owner.sizer,
+            simulator=owner.simulator,
+        ).snapshot()
+        == saved
+    )
+    for bad in (
+        replace(saved, cursor=DecisionCursor(None, None)),
+        replace(
+            saved,
+            pending=replace(
+                saved.pending, as_of=saved.cursor.previous_as_of + timedelta(days=1)
+            ),
+        ),
+    ):
+        with pytest.raises(ValueError, match="CLOCK"):
+            _EvaluationAccount.restored(
+                bad,
+                agent=owner.member(first),
+                sizer=owner.sizer,
+                simulator=owner.simulator,
+            )
+
+
+def test_account_lifetime_timestamps_are_bounded_and_ordered_by_committed_clock() -> (
+    None
+):
+    import pytest
+
+    owner = _lifetime_accounts()
+    saved = owner.snapshot()
+    population = owner.population
+    assert isinstance(population, agent.PopulationState)
+    assert saved.cursor.previous_as_of is not None
+    as_of = saved.cursor.previous_as_of
+    assert (
+        PopulationAccounts.restored(
+            saved,
+            population=agent.PopulationState.restored(population.snapshot()),
+            sizer=owner.sizer,
+            simulator=owner.simulator,
+        ).snapshot()
+        == saved
+    )
+    for bad in (
+        replace(
+            saved,
+            opened_at=tuple(
+                (
+                    identity,
+                    as_of + timedelta(days=1) if identity == "departed" else instant,
+                )
+                for identity, instant in saved.opened_at
+            ),
+        ),
+        replace(saved, closed_at=(("departed", as_of - timedelta(days=1)),)),
+        replace(saved, closed_at=(("departed", as_of + timedelta(days=1)),)),
+        replace(saved, closed_at=(("departed", as_of.replace(tzinfo=None)),)),
+    ):
+        with pytest.raises(ValueError, match="CLOCK"):
+            PopulationAccounts.restored(
+                bad,
+                population=agent.PopulationState.restored(population.snapshot()),
+                sizer=owner.sizer,
+                simulator=owner.simulator,
+            )
+    assert owner.snapshot() == saved
+
+
+def test_settlement_clock_restore_refuses_partial_nonfinite_and_non_utc_values() -> (
+    None
+):
+    import math
+    from datetime import UTC, datetime, timezone
+
+    import pytest
+
+    from liq.evolution.ecology.checkpoint_state import DecisionCursor
+    from liq.evolution.ecology.step import DecisionStep
+
+    instant = datetime(2026, 1, 1, tzinfo=UTC)
+    for bad in (
+        DecisionCursor(None, instant),
+        DecisionCursor(1.0, None),
+        DecisionCursor(math.nan, instant),
+        DecisionCursor(0.0, instant),
+        DecisionCursor(-1.0, instant),
+        DecisionCursor(1.0, instant.replace(tzinfo=None)),
+        DecisionCursor(1.0, instant.replace(tzinfo=timezone(timedelta(hours=1)))),
+    ):
+        with pytest.raises(ValueError, match="CLOCK"):
+            DecisionStep.restored(bad)
+
+
+def test_saved_book_validation_refuses_nonfinite_or_misaligned_attribution_lags() -> (
+    None
+):
+    import math
+
+    import pytest
+
+    from liq.evolution.ecology.book_ledger import BookLedger
+
+    owner = _lifetime_accounts()
+    ledger = BookLedger.open(
+        instrument=owner.instrument,
+        band=0.0,
+        cost=owner.simulator.cost_provenance(),
+        opening_equity=owner.opening_equity,
+    )
+    assert ledger.detached() == ledger
+    for bad in (
+        replace(ledger, costs_charged=math.nan),
+        replace(ledger, close=math.nan),
+        replace(ledger, de_risk_latched=1),
+        replace(ledger, _last=replace(ledger._last, agent_ids=("first",), shares=())),
+    ):
+        with pytest.raises(ValueError, match="STATE"):
+            bad.detached()
+
+
+def test_allocation_restore_refuses_partial_histories_and_foreign_band() -> None:
+    import pytest
+
+    from liq.evolution.ecology.fixed_share import (
+        CONTRACT_SHA256,
+        ETA,
+        SHARE_RATE,
+        FixedShare,
+    )
+    from liq.evolution.ecology.population_accounts import FixedShareAllocation
+
+    accounts = _lifetime_accounts()
+    aggregator = FixedShare(
+        contract_sha256=CONTRACT_SHA256, eta=ETA, share_rate=SHARE_RATE
+    )
+    risk = adapters.NullPortfolioRisk()
+    allocation = FixedShareAllocation(
+        accounts, aggregator=aggregator, risk=risk, band=0.0
+    )
+    snapshot = getattr(allocation, "snapshot", None)
+    assert callable(snapshot), "allocation needs all recorded weight/outcome history"
+    saved = snapshot()
+    restore = getattr(FixedShareAllocation, "restored", None)
+    assert callable(restore), "allocation needs validated rebound restore"
+    restored = restore(
+        saved, accounts=accounts, aggregator=aggregator, risk=risk, band=0.0
+    )
+    assert saved.weight_history == () and restored._weights == []
+    assert saved.recorded_history == () and restored._read == []
+    assert restored.weights.weights.tobytes() == saved.weights.weights.tobytes()
+    for bad in (
+        replace(saved, weight_history=(saved.weights,)),
+        replace(saved, recorded_history=(accounts.recorded(),)),
+        replace(
+            saved,
+            weight_history=(saved.weights,),
+            recorded_history=(accounts.recorded(),),
+        ),
+    ):
+        with pytest.raises(ValueError, match="STATE"):
+            restore(bad, accounts=accounts, aggregator=aggregator, risk=risk, band=0.0)
+    with pytest.raises(ValueError):
+        restore(saved, accounts=accounts, aggregator=aggregator, risk=risk, band=0.5)
+    assert restored.snapshot().ledger == saved.ledger
+
+
+def test_archive_restore_rejects_a_late_bad_exclusion_without_installing_prefix() -> (
+    None
+):
+    from datetime import UTC, datetime
+
+    import pytest
+
+    from liq.evolution.ecology.types import ArchiveEntry, Descriptor
+
+    source = _population(_founded())
+    first = source.agent_ids()[0]
+    entry = ArchiveEntry(
+        agent_id=first,
+        genome=source.state.genome(first),
+        descriptor=Descriptor(
+            values=dict.fromkeys(source._axes, 2.0),
+            schema_version=DESCRIPTOR_SCHEMA_VERSION,
+        ),
+        objectives=dict.fromkeys(("objective",), 0.0),
+        recorded_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    assert not source.record(entry)
+    snapshot = getattr(source, "snapshot", None)
+    assert callable(snapshot), "archive snapshot must include excluded coordinates"
+    saved = snapshot("same-run")
+    target = _population(_founded())
+    restore = getattr(target, "restore_snapshot", None)
+    assert callable(restore), "archive restore must validate before installing"
+    bad = replace(
+        entry, descriptor=replace(entry.descriptor, schema_version="foreign-vocabulary")
+    )
+    with pytest.raises(ValueError):
+        restore(replace(saved, excluded=(entry, bad)), "same-run")
+    assert target.excluded() == () and target.coverage().filled == 0
+    restore(saved, "same-run")
+    assert target.excluded() == (entry,)
+
+
+def test_walk_checkpoint_detaches_histories_and_rejects_foreign_chronology() -> None:
+    from datetime import UTC, datetime
+
+    import pytest
+
+    from liq.evolution.ecology import driver
+
+    cursor_type = getattr(driver, "WalkCursor", None)
+    assert cursor_type is not None, "walk state must have an explicit resumable owner"
+    declared = config.EcologyConfig(run_id="state-only")
+    cursor = cursor_type.start(declared)
+    instruments = ["metadata-only"]
+    marker = driver.Visit(
+        as_of=datetime(2026, 1, 1, tzinfo=UTC),
+        segment_id="first",
+        segment_role="train",
+        instruments=(),
+    )
+    cursor.advance(replace(marker, instruments=instruments))
+    saved = cursor.snapshot()
+    instruments.clear()
+    assert saved.visits[0].instruments == ("metadata-only",)
+    cursor.advance(
+        replace(marker, as_of=marker.as_of + timedelta(days=1), segment_id="second")
+    )
+    assert len(saved.visits) == 1
+    restored = cursor_type.restored(saved, config=declared)
+    assert restored.snapshot() == saved
+    before = cursor.snapshot()
+    with pytest.raises(driver.HistoryNotWalkedForward):
+        cursor.advance(marker)
+    assert cursor.snapshot() == before
+    with pytest.raises(ValueError):
+        cursor_type.restored(replace(saved, next_index=2), config=declared)
+    with pytest.raises(ValueError):
+        cursor_type.restored(saved, config=replace(declared, run_id="foreign"))
+
+
+def test_walk_appends_to_one_history_buffer_between_checkpoints() -> None:
+    from datetime import UTC, datetime
+
+    from liq.evolution.ecology import driver
+
+    cursor_type = getattr(driver, "WalkCursor", None)
+    assert cursor_type is not None, "walk needs O(1) per-record mutable history append"
+    cursor = cursor_type.start(config.EcologyConfig(run_id="state-only"))
+    backing = cursor._visits
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    for index in range(1000):
+        cursor.advance(
+            driver.Visit(
+                as_of=start + timedelta(seconds=index),
+                segment_id="metadata",
+                segment_role="train",
+                instruments=(),
+            )
+        )
+        assert cursor._visits is backing
+    assert cursor.next_index == len(backing) == 1000
+
+
+def test_turnover_restore_detaches_nonempty_history_and_checks_context() -> None:
+    from datetime import UTC, datetime
+
+    import pytest
+
+    from liq.evolution.ecology.steady_state import BarTurnover, SteadyState
+    from tests.ecology.test_steady_state import _loop, _turnover
+
+    owner = _loop(turnover=_turnover())
+    owner._index = 0
+    owner._per_bar.append(
+        BarTurnover(as_of=datetime(2026, 1, 1, tzinfo=UTC), births=0, deaths=0)
+    )
+    snapshot = getattr(owner, "snapshot", None)
+    assert callable(snapshot), "turnover needs its complete owned history"
+    saved = snapshot()
+    restore = getattr(SteadyState, "restored", None)
+    assert callable(restore), "turnover needs validated detached restoration"
+    state = agent.PopulationState.restored(owner.state.snapshot())
+    population = adapters.ArrayGenomePopulation(
+        state=state,
+        descriptor_schema_version=owner.population.descriptor_schema_version,
+    )
+    accounts = PopulationAccounts.restored(
+        owner.accounts.snapshot(),
+        population=state,
+        sizer=owner.accounts.sizer,
+        simulator=owner.accounts.simulator,
+    )
+    restored = restore(
+        saved,
+        population=population,
+        state=state,
+        deflator=owner.deflator,
+        config=owner.config,
+        accounts=accounts,
+        allocation=None,
+    )
+    assert restored.snapshot() == saved
+    restored._per_bar.clear()
+    assert len(saved.per_bar) == len(owner._per_bar) == 1
+    with pytest.raises(ValueError):
+        restore(
+            replace(saved, index=1),
+            population=population,
+            state=state,
+            deflator=owner.deflator,
+            config=owner.config,
+            accounts=accounts,
+            allocation=None,
+        )
+    with pytest.raises(ValueError):
+        restore(
+            saved,
+            population=population,
+            state=state,
+            deflator=owner.deflator,
+            config=replace(owner.config, run_id="foreign"),
+            accounts=accounts,
+            allocation=None,
+        )
+    assert owner.snapshot() == saved
+
+    for malformed in (
+        replace(saved, agent_ids=()),
+        replace(saved, born_index=()),
+        replace(saved, born_index=tuple((key, -1) for key, _ in saved.born_index)),
+        replace(saved, refusals_at_start=-1),
+        replace(saved, index=1, per_bar=(saved.per_bar[0], saved.per_bar[0])),
+    ):
+        with pytest.raises(ValueError):
+            restore(
+                malformed,
+                population=population,
+                state=state,
+                deflator=owner.deflator,
+                config=owner.config,
+                accounts=accounts,
+                allocation=None,
+            )
+        assert owner.snapshot() == saved
+
+
+def test_record_only_restore_accepts_its_nonempty_same_run_archive_but_fresh_refuses() -> (
+    None
+):
+    from datetime import UTC, datetime
+
+    import pytest
+
+    from liq.evolution.ecology.steady_state import BarTurnover, SteadyState
+    from liq.evolution.ecology.types import ArchiveEntry, Descriptor
+    from tests.ecology.test_steady_state import _founded_for_the_record, _record_only
+    from tests.support import record_trace
+
+    state = _founded_for_the_record()
+    population = record_trace.declared(state)
+    owner = _record_only(population, state)
+    as_of = datetime(2026, 1, 1, tzinfo=UTC)
+    owner._index = 0
+    owner._per_bar.append(BarTurnover(as_of=as_of, births=0, deaths=0))
+    first = state.agent_ids()[0]
+    entry = ArchiveEntry(
+        agent_id=first,
+        genome=state.genome(first),
+        descriptor=Descriptor(
+            values=dict.fromkeys(population._axes, 0.5),
+            schema_version=population.descriptor_schema_version,
+        ),
+        objectives={
+            f"objective-{index}": 0.0
+            for index in range(len(population.archive.objective_directions))
+        },
+        recorded_at=as_of,
+    )
+    assert population.record(entry)
+    saved = owner.snapshot()
+    held_archive = population.snapshot(owner.config.run_id)
+    restored_state = agent.PopulationState.restored(state.snapshot())
+    restored_population = record_trace.declared(restored_state)
+    restored_population.restore_snapshot(held_archive, owner.config.run_id)
+    restored_accounts = PopulationAccounts.restored(
+        owner.accounts.snapshot(),
+        population=restored_state,
+        sizer=owner.accounts.sizer,
+        simulator=owner.accounts.simulator,
+    )
+    with pytest.raises(ValueError, match="record holds"):
+        _record_only(restored_population, restored_state)
+    restored = SteadyState.restored(
+        saved,
+        population=restored_population,
+        state=restored_state,
+        deflator=owner.deflator,
+        config=owner.config,
+        accounts=restored_accounts,
+        allocation=None,
+        held_archive=held_archive,
+    )
+    assert restored.snapshot() == saved
+    assert restored.population.persisted(owner.config.run_id) == held_archive.payload
+    for malformed in (None, replace(held_archive, excluded=(entry,))):
+        with pytest.raises(ValueError):
+            SteadyState.restored(
+                saved,
+                population=restored_population,
+                state=restored_state,
+                deflator=owner.deflator,
+                config=owner.config,
+                accounts=restored_accounts,
+                allocation=None,
+                held_archive=malformed,
+            )
 
 
 def test_a_snapshot_between_a_decision_and_its_outcome_resumes_the_same() -> None:
@@ -675,3 +1383,72 @@ def _with_the_position_lost(
         put_away,
         agents=tuple(replace(held, realised=0.0) for held in put_away.agents),
     )
+
+
+def test_walk_refuses_invalid_cursor_metadata_before_visiting_anything() -> None:
+    from datetime import UTC, datetime
+
+    import pytest
+
+    from liq.evolution.ecology import driver
+
+    declared = config.EcologyConfig(run_id="state-only")
+    cursor = driver.WalkCursor.start(declared)
+    saved = cursor.snapshot()
+    marker = driver.Visit(
+        as_of=datetime(2026, 1, 1, tzinfo=UTC),
+        segment_id="",
+        segment_role="train",
+        instruments=(),
+    )
+    with pytest.raises(ValueError, match="CLOCK"):
+        cursor.advance(marker)
+    with pytest.raises(ValueError, match="CLOCK"):
+        driver.WalkCursor.restored(replace(saved, next_index=True), config=declared)
+    with pytest.raises(ValueError, match="RUN"):
+        driver.walk(
+            adapters.NullBarSource(window_count=0),
+            replace(declared, run_id="foreign"),
+            cursor=cursor,
+        )
+    assert cursor.snapshot() == saved
+
+
+def test_nonfinite_explicit_learning_refuses_without_changing_revision() -> None:
+    import math
+
+    import pytest
+
+    live = _founded()
+    saved = live.snapshot()
+    first = live.agent_ids()[0]
+    name = next(iter(live.learned_state(first)))
+    with pytest.raises(ValueError, match="STATE"):
+        live.learn(first, {name: math.nan})
+    assert live.snapshot() == saved
+
+
+def test_accounts_restore_refuses_duplicate_owner_before_installing_candidate() -> None:
+    import pytest
+
+    owner = _lifetime_accounts()
+    saved = owner.snapshot()
+    assert saved.members
+    assert (
+        PopulationAccounts.restored(
+            saved,
+            population=owner.population,
+            sizer=owner.sizer,
+            simulator=owner.simulator,
+        ).snapshot()
+        == saved
+    )
+    malformed = replace(saved, members=(*saved.members, saved.members[0]))
+    with pytest.raises(ValueError, match="OWNER"):
+        PopulationAccounts.restored(
+            malformed,
+            population=owner.population,
+            sizer=owner.sizer,
+            simulator=owner.simulator,
+        )
+    assert owner.snapshot() == saved

@@ -118,6 +118,7 @@ class _TurnoverMixin(_PopulationStateFields):
                 model_version=birth.model_version,
             )
         )
+        self._state_versions.append(0)
         self._live((*self._ids, birth.agent_id))
         self._admit(row, born.held)
         lineage = _lineage(born.held)
@@ -192,6 +193,8 @@ class _TurnoverMixin(_PopulationStateFields):
             store[row] = store[last]
         self._versions[row] = self._versions[last]
         self._versions.pop()
+        self._state_versions[row] = self._state_versions[last]
+        self._state_versions.pop()
         ids = list(self._ids)
         ids[row] = ids[last]
         ids.pop()

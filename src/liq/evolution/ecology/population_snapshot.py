@@ -20,6 +20,7 @@ from .agent_contracts import (
     StorageReport,
 )
 from .agent_genes import STORAGE_DTYPE
+from .checkpoint_state import StateRefused
 from .population_state_fields import _PopulationStateFields
 
 
@@ -55,6 +56,14 @@ class _SnapshotMixin(_PopulationStateFields):
             departed=tuple(self._lineage_of[agent_id] for agent_id in self._departed),
             admission_refusals=self._refusals,
             reference_returns=self.reference_returns(),
+            state_versions=MappingProxyType(
+                dict(zip(self._ids, self._state_versions, strict=True))
+            )
+            if self._provenance_complete
+            else None,
+            next_decision_index=self._next_decision_index
+            if self._provenance_complete
+            else None,
         )
 
     def _hold_the_reference_returns(self, returns: tuple[float, ...]) -> None:
@@ -86,6 +95,15 @@ class _SnapshotMixin(_PopulationStateFields):
                     for row, agent_id in enumerate(self._ids)
                 }
             ),
+            state_versions=MappingProxyType(
+                dict(zip(self._ids, self._shown_versions, strict=True))
+            )
+            if self._shown_versions is not None
+            else None,
+            origin_index=self._shown_origin_index,
+            matures_at_index=self._shown_origin_index + 1
+            if self._shown_origin_index is not None
+            else None,
         )
 
     def _resume_pending(
@@ -117,6 +135,15 @@ class _SnapshotMixin(_PopulationStateFields):
                 f"the pending reading carries {sorted(widths)} values per agent "
                 f"where the population reads {self._features} features"
             )
+        if not all(np.isfinite(reading).all() for reading in pending.readings.values()):
+            raise StateRefused("READING")
+        self._shown_versions = (
+            tuple(pending.state_versions[identity] for identity in self._ids)
+            if pending.state_versions is not None
+            and set(pending.state_versions) == set(self._ids)
+            else None
+        )
+        self._shown_origin_index = pending.origin_index
         return pending.as_of, np.asarray(
             [pending.readings[agent_id] for agent_id in self._ids],
             dtype=STORAGE_DTYPE,
@@ -168,6 +195,8 @@ class _SnapshotMixin(_PopulationStateFields):
     def _refuse_a_misfit(self, held: AgentSnapshot) -> None:
         """Refuse an agent that does not fit the population's layout."""
         genes = held.genome.genes
+        if not np.isfinite((held.intended, held.realised)).all():
+            raise StateRefused("POSITION")
         if held.genome.schema_version != self.gene_schema_version:
             raise ValueError(
                 f"{held.agent_id!r} carries gene schema "

@@ -89,15 +89,17 @@ are refused.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from types import MappingProxyType
+from typing import assert_never
 
 import numpy as np
 
 from liq.evolution.ecology import descriptors as declared_axes
 from liq.evolution.ecology import inheritance
 from liq.evolution.ecology.config import (
+    AllocationConfig,
     EcologyConfig,
     Inheritance,
     TurnoverConfig,
@@ -127,6 +129,8 @@ from liq.evolution.ecology.types import (
     UtcTimestamp,
 )
 
+from .account_factory import NativeAccounts
+from .account_origin import ActingPoint
 from .agent import PopulationState
 from .agent_contracts import (
     AgentBirth,
@@ -135,6 +139,13 @@ from .agent_contracts import (
     Lineage,
     StartingStateOutsideItsBound,
 )
+from .checkpoint_state import (
+    ArchiveSnapshot,
+    StateRefused,
+    TurnoverSnapshot,
+    archive_corresponds,
+)
+from .driver import WalkCursor
 from .population_accounts import (
     AllocationRecord,
     FixedShareAllocation,
@@ -169,6 +180,67 @@ _SPAWN = 1
 #: Why a run reports no initial archive coverage: no trigger offered an entry
 #: (``liq-docs/plans/oracle-v4-archive-interaction-2026-10-02.md`` §2.6).
 NO_OFFERING_TRIGGER = "no agent was both assessed and described"
+
+
+def _detached_birth(value: Birth) -> Birth:
+    return replace(
+        value,
+        parents=tuple(value.parents),
+        genome=replace(value.genome, genes=MappingProxyType(dict(value.genome.genes))),
+        boundary_firings=MappingProxyType(dict(value.boundary_firings)),
+    )
+
+
+def _detached_record_trigger(value: RecordOnlyTrigger) -> RecordOnlyTrigger:
+    return replace(
+        value,
+        descriptor_exclusions=MappingProxyType(
+            {
+                axis: MappingProxyType(dict(counts))
+                for axis, counts in value.descriptor_exclusions.items()
+            }
+        ),
+        drift=None if value.drift is None else MappingProxyType(dict(value.drift)),
+        population_quantiles=MappingProxyType(
+            {
+                axis: None if values is None else tuple(values)
+                for axis, values in value.population_quantiles.items()
+            }
+        ),
+        raw_beta=MappingProxyType(dict(value.raw_beta)),
+    )
+
+
+def _detached_trigger(value: Trigger) -> Trigger:
+    match value:
+        case RecordOnlyTrigger():
+            return _detached_record_trigger(value)
+        case Trigger():
+            return value
+        case unreachable:
+            assert_never(unreachable)
+
+
+def _detached_reading(
+    value: declared_axes.Reading | None,
+) -> declared_axes.Reading | None:
+    if value is None:
+        return None
+    return replace(
+        value,
+        described=MappingProxyType(
+            {
+                identity: replace(
+                    descriptor,
+                    values=MappingProxyType(dict(descriptor.values)),
+                    raw=MappingProxyType(dict(descriptor.raw)),
+                    excluded=MappingProxyType(dict(descriptor.excluded)),
+                )
+                for identity, descriptor in value.described.items()
+            }
+        ),
+        undescribed=MappingProxyType(dict(value.undescribed)),
+    )
 
 
 class PopulationBandBreached(EcologyError):
@@ -561,7 +633,43 @@ class SteadyState:
         log: RunLog = SILENT,
         descriptor_declaration: declared_axes.DescriptorDeclaration | None = None,
         portfolio_risk: PortfolioRisk | None = None,
+        native: NativeAccounts | None = None,
     ) -> None:
+        self._initialize(
+            population=population,
+            state=state,
+            deflator=deflator,
+            config=config,
+            instrument=instrument,
+            sizer=sizer,
+            simulator=simulator,
+            opening_equity=opening_equity,
+            log=log,
+            descriptor_declaration=descriptor_declaration,
+            portfolio_risk=portfolio_risk,
+            restoring=False,
+            native=native,
+        )
+
+    def _initialize(
+        self,
+        *,
+        population: AgentPopulation,
+        state: PopulationState,
+        deflator: FitnessDeflator,
+        config: EcologyConfig,
+        instrument: InstrumentId,
+        sizer: RiskSizer,
+        simulator: ExecutionSimulator,
+        opening_equity: float,
+        log: RunLog,
+        descriptor_declaration: declared_axes.DescriptorDeclaration | None,
+        portfolio_risk: PortfolioRisk | None,
+        restoring: bool,
+        rebound: tuple[PopulationAccounts, FixedShareAllocation | None] | None = None,
+        native: NativeAccounts | None = None,
+    ) -> None:
+        """Share bindings while keeping fresh-run archive admission separate from restore."""
         if config.turnover is None:
             raise ValueError(
                 "a steady-state pass needs a turnover configuration; one without "
@@ -575,21 +683,30 @@ class SteadyState:
         self._refuse_what_the_records_refuse()
         self._offers_on = config.diversity_record == "record_only"
         self._declaration = (
-            self._refuse_an_unrecordable_population(descriptor_declaration)
+            self._refuse_an_unrecordable_population(
+                descriptor_declaration, restoring=restoring
+            )
             if self._offers_on
             else None
         )
         self._last_reading: declared_axes.Reading | None = None
         self._first_offering: RecordOnlyTrigger | None = None
-        self.accounts = PopulationAccounts(
-            state,
-            instrument=instrument,
-            sizer=sizer,
-            simulator=simulator,
-            opening_equity=opening_equity,
-            log=log,
-        )
-        self.allocation = self._allocation(portfolio_risk)
+        if rebound is None:
+            self.accounts = PopulationAccounts(
+                state,
+                instrument=instrument,
+                sizer=sizer,
+                simulator=simulator,
+                opening_equity=opening_equity,
+                log=log,
+                native=native,
+            )
+            self.allocation = self._allocation(portfolio_risk)
+        else:
+            self.accounts, self.allocation = rebound
+            settings = self._allocation_settings(portfolio_risk)
+            if (settings is None) != (self.allocation is None):
+                raise StateRefused("STATE")
         living = state.agent_ids()
         self._born_index: dict[AgentId, int] = dict.fromkeys(living, 0)
         self._admission_order: dict[AgentId, int] = {
@@ -603,6 +720,146 @@ class SteadyState:
         self._births: list[Birth] = []
         self._per_bar: list[BarTurnover] = []
         self._firings: dict[str, int] = dict.fromkeys(state.gene_names, 0)
+
+    def snapshot(self) -> TurnoverSnapshot:
+        """Detach this coordinator's cursors and complete turnover/descriptor histories."""
+        return TurnoverSnapshot(
+            self.config,
+            self.state.agent_ids(),
+            self._index,
+            tuple(sorted(self._born_index.items())),
+            tuple(sorted(self._admission_order.items())),
+            self._refusals_at_start,
+            self._refused_here,
+            tuple(sorted(self._firings.items())),
+            tuple(_detached_trigger(value) for value in self._triggers),
+            tuple(self._deaths),
+            tuple(_detached_birth(value) for value in self._births),
+            tuple(self._per_bar),
+            _detached_reading(self._last_reading),
+            None
+            if self._first_offering is None
+            else _detached_record_trigger(self._first_offering),
+        )
+
+    @classmethod
+    def restored(
+        cls,
+        saved: TurnoverSnapshot,
+        *,
+        population: AgentPopulation,
+        state: PopulationState,
+        deflator: FitnessDeflator,
+        config: EcologyConfig,
+        accounts: PopulationAccounts,
+        allocation: FixedShareAllocation | None,
+        held_archive: ArchiveSnapshot | None = None,
+        log: RunLog = SILENT,
+        descriptor_declaration: declared_axes.DescriptorDeclaration | None = None,
+        portfolio_risk: PortfolioRisk | None = None,
+    ) -> SteadyState:
+        """Restore owned state around already-restored, consistently rebound producers."""
+        if saved.config != config:
+            raise StateRefused("RUN")
+        if (
+            saved.agent_ids != state.agent_ids()
+            or population.agent_ids() != state.agent_ids()
+            or accounts.population is not state
+            or (allocation is not None and allocation._accounts is not accounts)
+        ):
+            raise StateRefused("OWNER")
+        if (
+            type(saved.index) is not int
+            or saved.index < -1
+            or len(saved.per_bar) != saved.index + 1
+        ):
+            raise StateRefused("CLOCK")
+        born, order, firings = (
+            dict(saved.born_index),
+            dict(saved.admission_order),
+            dict(saved.firings),
+        )
+        if (
+            saved.born_index != tuple(sorted(born.items()))
+            or saved.admission_order != tuple(sorted(order.items()))
+            or saved.firings != tuple(sorted(firings.items()))
+            or set(born) != set(order)
+            or not set(saved.agent_ids) <= set(born)
+            or set(firings) != set(state.gene_names)
+        ):
+            raise StateRefused("STATE")
+        if (
+            any(
+                type(value) is not int or value < 0 or value > max(0, saved.index)
+                for value in born.values()
+            )
+            or any(type(value) is not int for value in order.values())
+            or sorted(order.values()) != list(range(len(order)))
+            or any(type(value) is not int or value < 0 for value in firings.values())
+        ):
+            raise StateRefused("STATE")
+        if (
+            type(saved.refusals_at_start) is not int
+            or type(saved.refused_here) is not int
+            or not 0 <= saved.refusals_at_start <= state.admission_refusals()
+            or not 0
+            <= saved.refused_here
+            <= state.admission_refusals() - saved.refusals_at_start
+        ):
+            raise StateRefused("STATE")
+        if any(
+            type(record.index) is not int or not 0 <= record.index <= saved.index
+            for record in saved.triggers
+        ) or any(
+            later.as_of <= earlier.as_of
+            for earlier, later in zip(saved.per_bar, saved.per_bar[1:], strict=False)
+        ):
+            raise StateRefused("CLOCK")
+        if config.diversity_record == "record_only":
+            if held_archive is None or held_archive.payload.run_id != config.run_id:
+                raise StateRefused("RUN")
+            actual_archive = ArchiveSnapshot(
+                population.persisted(config.run_id), tuple(population.excluded())
+            )
+            if not archive_corresponds(held_archive, actual_archive):
+                raise StateRefused("STATE")
+        candidate = cls.__new__(cls)
+        candidate._initialize(
+            population=population,
+            state=state,
+            deflator=deflator,
+            config=config,
+            instrument=accounts.instrument,
+            sizer=accounts.sizer,
+            simulator=accounts.simulator,
+            opening_equity=accounts.opening_equity,
+            log=log,
+            descriptor_declaration=descriptor_declaration,
+            portfolio_risk=portfolio_risk,
+            restoring=True,
+            rebound=(accounts, allocation),
+        )
+        candidate._index, candidate._born_index, candidate._admission_order = (
+            saved.index,
+            born,
+            order,
+        )
+        candidate._refusals_at_start, candidate._refused_here = (
+            saved.refusals_at_start,
+            saved.refused_here,
+        )
+        candidate._firings = firings
+        candidate._triggers = [_detached_trigger(value) for value in saved.triggers]
+        candidate._deaths = list(saved.deaths)
+        candidate._births = [_detached_birth(value) for value in saved.births]
+        candidate._per_bar = list(saved.per_bar)
+        candidate._last_reading = _detached_reading(saved.last_reading)
+        candidate._first_offering = (
+            None
+            if saved.first_offering is None
+            else _detached_record_trigger(saved.first_offering)
+        )
+        return candidate
 
     def _refuse_what_the_records_refuse(self) -> None:
         turnover, state = self.turnover, self.state
@@ -647,12 +904,22 @@ class SteadyState:
     def _allocation(
         self, portfolio_risk: PortfolioRisk | None
     ) -> FixedShareAllocation | None:
-        """The allocation hook the configuration names, or ``None`` where it names none.
+        """Construct the configured allocation only for a fresh run."""
+        settings = self._allocation_settings(portfolio_risk)
+        if settings is None:
+            return None
+        configured, risk = settings
+        return FixedShareAllocation(
+            self.accounts,
+            aggregator=configured.aggregator(),
+            risk=risk,
+            band=configured.band,
+        )
 
-        Raises:
-            ValueError: If an allocation is configured with no portfolio-risk
-                port, or a port is handed with no allocation configured.
-        """
+    def _allocation_settings(
+        self, portfolio_risk: PortfolioRisk | None
+    ) -> tuple[AllocationConfig, PortfolioRisk] | None:
+        """Validate actual configured ports without constructing or replacing owners."""
         configured = self.config.allocation
         if configured is None:
             if portfolio_risk is not None:
@@ -666,15 +933,10 @@ class SteadyState:
                 "an allocation is configured but no portfolio-risk port was "
                 "handed; the aggregate book's bounds are the port's"
             )
-        return FixedShareAllocation(
-            self.accounts,
-            aggregator=configured.aggregator(),
-            risk=portfolio_risk,
-            band=configured.band,
-        )
+        return configured, portfolio_risk
 
     def _refuse_an_unrecordable_population(
-        self, handed: declared_axes.DescriptorDeclaration | None
+        self, handed: declared_axes.DescriptorDeclaration | None, *, restoring: bool
     ) -> declared_axes.DescriptorDeclaration:
         """The population's own declaration, once its record can be offered to.
 
@@ -700,7 +962,7 @@ class SteadyState:
                 "and a second copy cannot disagree with it"
             )
         held = len(population.recorded())
-        if held:
+        if held and not restoring:
             raise ValueError(
                 f"the population's record holds {held} entr"
                 f"{'y' if held == 1 else 'ies'} before the run's first trigger; a "
@@ -708,10 +970,23 @@ class SteadyState:
             )
         return declaration
 
-    def run(self, source: BarSource) -> SteadyStateRun:
+    def run(
+        self,
+        source: BarSource,
+        *,
+        cursor: WalkCursor | None = None,
+        point_for: Callable[[BarWindow, int], ActingPoint] | None = None,
+        on_decision: Callable[[BarWindow, WalkCursor], None] | None = None,
+    ) -> SteadyStateRun:
         """Walk ``source`` once, turning the population over at every trigger."""
         evaluation = self.accounts.run(
-            source, self.config, turnover=self._turn_over, allocation=self.allocation
+            source,
+            self.config,
+            turnover=self._turn_over,
+            allocation=self.allocation,
+            cursor=cursor,
+            point_for=point_for,
+            on_decision=on_decision,
         )
         allocated = None if self.allocation is None else self.allocation.record()
         report = TurnoverReport(
@@ -915,8 +1190,12 @@ class SteadyState:
 
     def _die(self, candidate: Candidate, kind: DeathKind, window: BarWindow) -> None:
         """The one exit: depart the population, close the account, record the label."""
+        origin = self.accounts.departure_origin(candidate.agent_id, window.as_of)
         self.state.depart(candidate.agent_id, died_at=window.as_of, kind=kind)
-        self.accounts.close(candidate.agent_id, as_of=window.as_of)
+        if origin is None:
+            self.accounts.close(candidate.agent_id, as_of=window.as_of)
+        else:
+            self.accounts.close(candidate.agent_id, as_of=window.as_of, origin=origin)
         fitness = candidate.fitness
         self._deaths.append(
             Death(

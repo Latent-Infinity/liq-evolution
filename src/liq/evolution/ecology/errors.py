@@ -39,7 +39,7 @@ as a domain error invites someone to catch it.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 from liq.evolution.errors import LiqEvolutionError
@@ -65,7 +65,7 @@ def translating(
     *,
     into: type[EcologyError],
     action: str,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Re-raise a provider's failure as an ecology error, keeping the original.
 
     Args:

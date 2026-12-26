@@ -39,7 +39,7 @@ and what was actually handed over cannot drift apart.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from liq.evolution.ecology.config import EcologyConfig
 from liq.evolution.ecology.errors import EcologyError
@@ -52,6 +52,8 @@ from liq.evolution.ecology.types import (
     UtcTimestamp,
     _UtcTimestampMixin,
 )
+
+from .checkpoint_state import StateRefused, WalkSnapshot
 
 __all__ = [
     "HistoryNotWalkedForward",
@@ -145,6 +147,107 @@ class WalkReport:
         return tuple(entered)
 
 
+@dataclass(frozen=True, slots=True)
+class WalkCursor:
+    """Mutable chronology owner with O(1) history appends between explicit snapshots."""
+
+    run_id: str
+    window_carries_across_segments: bool
+    _visits: list[Visit] = field(default_factory=list, repr=False)
+    _crossings: list[SegmentCrossing] = field(default_factory=list, repr=False)
+    _departed: set[str] = field(default_factory=set, repr=False)
+
+    @classmethod
+    def start(cls, config: EcologyConfig) -> WalkCursor:
+        return cls(config.run_id, config.window_carries_across_segments)
+
+    @property
+    def next_index(self) -> int:
+        return len(self._visits)
+
+    @property
+    def visits(self) -> tuple[Visit, ...]:
+        return tuple(self._visits)
+
+    @property
+    def crossings(self) -> tuple[SegmentCrossing, ...]:
+        return tuple(self._crossings)
+
+    @property
+    def departed_segments(self) -> tuple[str, ...]:
+        return tuple(sorted(self._departed))
+
+    def check_next(self, marker: Visit) -> SegmentCrossing | None:
+        """Validate chronology without changing any history or calling a visitor."""
+        if not marker.segment_id or len(set(marker.instruments)) != len(
+            marker.instruments
+        ):
+            raise StateRefused("CLOCK")
+        if not self._visits:
+            return None
+        previous = self._visits[-1]
+        _refuse_a_step_backwards(previous, marker)
+        if marker.segment_id == previous.segment_id:
+            return None
+        _refuse_a_segment_returned_to(self._departed, marker)
+        return SegmentCrossing(marker.as_of, previous.segment_id, marker.segment_id)
+
+    def advance(self, marker: Visit) -> WalkCursor:
+        """Commit one detached visit only after every chronology guard accepts it."""
+        marker = replace(marker, instruments=tuple(marker.instruments))
+        crossing = self.check_next(marker)
+        if crossing is not None:
+            self._departed.add(crossing.left)
+            self._crossings.append(crossing)
+        self._visits.append(marker)
+        return self
+
+    def snapshot(self) -> WalkSnapshot:
+        return WalkSnapshot(
+            self.run_id,
+            self.window_carries_across_segments,
+            self.next_index,
+            self.visits,
+            self.crossings,
+            self.departed_segments,
+        )
+
+    @classmethod
+    def restored(cls, saved: WalkSnapshot, *, config: EcologyConfig) -> WalkCursor:
+        """Validate a detached chronological history under its original run contract."""
+        if (
+            saved.run_id != config.run_id
+            or type(saved.window_carries_across_segments) is not bool
+            or saved.window_carries_across_segments
+            != config.window_carries_across_segments
+        ):
+            raise StateRefused("RUN")
+        if (
+            type(saved.next_index) is not int
+            or saved.next_index < 0
+            or type(saved.visits) is not tuple
+        ):
+            raise StateRefused("CLOCK")
+        candidate = cls.start(config)
+        for marker in saved.visits:
+            candidate.advance(marker)
+        if (
+            candidate.next_index != saved.next_index
+            or candidate.crossings != saved.crossings
+            or candidate.departed_segments != saved.departed_segments
+        ):
+            raise StateRefused("CLOCK")
+        return candidate
+
+    def report(self) -> WalkReport:
+        return WalkReport(
+            self.run_id,
+            self.visits,
+            self.crossings,
+            self.window_carries_across_segments,
+        )
+
+
 def _shown_to_no_one(window: BarWindow) -> None:
     """Show a decision point to nobody, for a walk driven only to be measured."""
 
@@ -155,6 +258,8 @@ def walk(
     *,
     visit: Callable[[BarWindow], None] = _shown_to_no_one,
     log: RunLog = SILENT,
+    cursor: WalkCursor | None = None,
+    on_decision: Callable[[BarWindow, WalkCursor], None] | None = None,
 ) -> WalkReport:
     """Walk ``source`` forward once, showing each decision point to ``visit``.
 
@@ -176,6 +281,8 @@ def walk(
             point is written down once it has been shown, so a visit that
             raised is not recorded as one that happened. Silent until a run
             wires a writer.
+        on_decision: Called after the visit, cursor advance, and log, before
+            requesting another window. An error stops the walk.
 
     Returns:
         WalkReport: What the pass covered and where it crossed a boundary.
@@ -184,46 +291,33 @@ def walk(
         HistoryNotWalkedForward: If a decision point arrives at or before the
             one already passed, or in a segment the run has already left.
     """
-    visits: list[Visit] = []
-    crossings: list[SegmentCrossing] = []
-    behind: set[str] = set()
-    previous: BarWindow | None = None
+    cursor = WalkCursor.start(config) if cursor is None else cursor
+    if (
+        cursor.run_id != config.run_id
+        or cursor.window_carries_across_segments
+        != config.window_carries_across_segments
+    ):
+        raise StateRefused("RUN")
 
     for window in source.windows():
-        if previous is not None:
-            _refuse_a_step_backwards(previous, window)
-            if window.segment_id != previous.segment_id:
-                _refuse_a_segment_returned_to(behind, window)
-                behind.add(previous.segment_id)
-                crossings.append(
-                    SegmentCrossing(
-                        as_of=window.as_of,
-                        left=previous.segment_id,
-                        entered=window.segment_id,
-                    )
-                )
-                log.record("segment_crossed", bar_ts=window.as_of, stage="feature")
-        visits.append(
-            Visit(
-                as_of=window.as_of,
-                segment_id=window.segment_id,
-                segment_role=window.segment_role,
-                instruments=tuple(window.bars),
-            )
+        marker = Visit(
+            as_of=window.as_of,
+            segment_id=window.segment_id,
+            segment_role=window.segment_role,
+            instruments=tuple(window.bars),
         )
+        crossing = cursor.check_next(marker)
+        if crossing is not None:
+            log.record("segment_crossed", bar_ts=window.as_of, stage="feature")
         visit(window)
+        cursor.advance(marker)
         log.record("decision_point_shown", bar_ts=window.as_of, stage="feature")
-        previous = window
-
-    return WalkReport(
-        run_id=config.run_id,
-        visits=tuple(visits),
-        crossings=tuple(crossings),
-        window_carries_across_segments=config.window_carries_across_segments,
-    )
+        if on_decision is not None:
+            on_decision(window, cursor)
+    return cursor.report()
 
 
-def _refuse_a_step_backwards(previous: BarWindow, window: BarWindow) -> None:
+def _refuse_a_step_backwards(previous: Visit, window: Visit) -> None:
     """Refuse a decision point that does not advance on the one already passed."""
     if window.as_of <= previous.as_of:
         raise HistoryNotWalkedForward(
@@ -233,7 +327,7 @@ def _refuse_a_step_backwards(previous: BarWindow, window: BarWindow) -> None:
         )
 
 
-def _refuse_a_segment_returned_to(behind: set[str], window: BarWindow) -> None:
+def _refuse_a_segment_returned_to(behind: set[str], window: Visit) -> None:
     """Refuse re-entry to a walk-forward segment the run has already left."""
     if window.segment_id in behind:
         raise HistoryNotWalkedForward(

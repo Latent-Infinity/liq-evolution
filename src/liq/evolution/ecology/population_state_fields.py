@@ -57,6 +57,11 @@ class _PopulationStateFields(ABC):
     _update: online.OnlineUpdate | None
     _forgetting_at: int | None
     _shown: tuple[UtcTimestamp, np.ndarray] | None
+    _state_versions: list[int]
+    _next_decision_index: int
+    _provenance_complete: bool
+    _shown_versions: tuple[int, ...] | None
+    _shown_origin_index: int | None
     _bounds_reached: list[BoundReached]
 
     @abstractmethod

@@ -12,10 +12,12 @@ from liq.evolution.ecology.types import (
     Genome,
 )
 
+from .account_origin import ShownOrigin
 from .agent_contracts import (
     AgentVersions,
     Lineage,
 )
+from .checkpoint_state import StateRefused
 from .population_state_fields import _PopulationStateFields
 
 
@@ -32,6 +34,27 @@ class _AccessMixin(_PopulationStateFields):
                 dict(zip(self.gene_names, row.tolist(), strict=True))
             ),
             schema_version=self.gene_schema_version,
+        )
+
+    def learned_revision(self, agent_id: AgentId) -> int:
+        """Return the current learned-state revision, distinct from birth vocabulary versions."""
+        return self._state_versions[self._row(agent_id)]
+
+    def shown_origin(self) -> ShownOrigin:
+        """Read one bounded current origin without copying learned arrays or histories."""
+        if (
+            self._shown is None
+            or self._shown_versions is None
+            or self._shown_origin_index is None
+            or self._shown_versions != tuple(self._state_versions)
+            or self._next_decision_index != self._shown_origin_index + 1
+        ):
+            raise StateRefused("PROVENANCE")
+        return ShownOrigin(
+            self._shown_origin_index,
+            self._shown[0],
+            self._shown_origin_index + 1,
+            tuple(sorted(zip(self._ids, self._shown_versions, strict=True))),
         )
 
     def learned_state(self, agent_id: AgentId) -> Mapping[str, float]:
@@ -55,14 +78,19 @@ class _AccessMixin(_PopulationStateFields):
                 to give it and nothing would ever inherit.
         """
         row = self._row(agent_id)
-        for name, value in values.items():
+        for name in values:
             if name not in self._learned_at:
                 raise KeyError(
                     f"{agent_id!r} was not born able to learn {name!r}; what an "
                     f"agent can learn is declared at its birth, and it declared "
                     f"{self.learned_names}"
                 )
-            self._learned[row, self._learned_at[name]] = value
+        proposed = np.asarray(tuple(values.values()), dtype=np.float64)
+        if not np.isfinite(proposed).all():
+            raise StateRefused("STATE")
+        if values:
+            self._learned[row, [self._learned_at[name] for name in values]] = proposed
+            self._state_versions[row] += 1
 
     def intended(self, agent_id: AgentId) -> float:
         """Return the exposure one agent most recently wanted."""

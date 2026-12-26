@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
 from enum import StrEnum
+from types import MappingProxyType
 
 from liq.evolution.ecology.config import LearningConfig
 from liq.evolution.ecology.errors import EcologyError
@@ -331,9 +332,23 @@ class PendingReading(_UtcTimestampMixin):
 
     as_of: UtcTimestamp
     readings: Mapping[AgentId, tuple[float, ...]]
+    state_versions: Mapping[AgentId, int] | None = None
+    origin_index: int | None = None
+    matures_at_index: int | None = None
 
     def __post_init__(self) -> None:
         self._normalize_timestamps("as_of")
+        object.__setattr__(
+            self,
+            "readings",
+            MappingProxyType(
+                {key: tuple(value) for key, value in self.readings.items()}
+            ),
+        )
+        if self.state_versions is not None:
+            object.__setattr__(
+                self, "state_versions", MappingProxyType(dict(self.state_versions))
+            )
 
 
 @dataclass(frozen=True)
@@ -376,6 +391,8 @@ class PopulationSnapshot:
     departed: tuple[Lineage, ...] = ()
     admission_refusals: int = 0
     reference_returns: tuple[float, ...] = ()
+    state_versions: Mapping[AgentId, int] | None = None
+    next_decision_index: int | None = None
 
 
 @dataclass(frozen=True)

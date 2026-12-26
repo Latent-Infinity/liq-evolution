@@ -28,10 +28,14 @@ walking forward once is :func:`liq.evolution.ecology.driver.walk`'s.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 
 from liq.evolution.ecology.types import Bar, BarWindow, UtcTimestamp
+
+from .checkpoint_state import DecisionCursor, StateRefused
 
 __all__ = ["DecisionStep", "what_the_reading_earned"]
 
@@ -85,6 +89,26 @@ class DecisionStep:
 
     previous_close: float | None = None
     previous_as_of: UtcTimestamp | None = None
+
+    def snapshot(self) -> DecisionCursor:
+        """Detach the settlement clock without consuming any input."""
+        return DecisionCursor(self.previous_close, self.previous_as_of)
+
+    @classmethod
+    def restored(cls, cursor: DecisionCursor) -> DecisionStep:
+        """Validate both halves before returning a detached settlement clock."""
+        if (cursor.previous_close is None) != (cursor.previous_as_of is None):
+            raise StateRefused("CLOCK")
+        if cursor.previous_close is not None and (
+            not math.isfinite(cursor.previous_close) or cursor.previous_close <= 0.0
+        ):
+            raise StateRefused("CLOCK")
+        if cursor.previous_as_of is not None and (
+            cursor.previous_as_of.tzinfo is None
+            or cursor.previous_as_of.utcoffset() != timedelta(0)
+        ):
+            raise StateRefused("CLOCK")
+        return cls(cursor.previous_close, cursor.previous_as_of)
 
     def take[DecidedT](
         self,

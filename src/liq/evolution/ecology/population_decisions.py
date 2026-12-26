@@ -138,6 +138,10 @@ class _DecisionsMixin(_PopulationStateFields):
         raw = np.broadcast_to(values, (len(self._ids), self._features))
         standardised = self._update.standardise(self._learned, raw, self._forgetting())
         consumed = standardised * consulted
+        self._state_versions = [value + 1 for value in self._state_versions]
+        self._shown_versions = tuple(self._state_versions)
+        self._shown_origin_index = self._next_decision_index
+        self._next_decision_index += 1
         self._shown = (as_of, consumed)
         return consumed
 

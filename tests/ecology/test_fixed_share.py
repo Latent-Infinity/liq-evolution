@@ -538,3 +538,67 @@ def test_the_allocation_table_is_strict() -> None:
         fs.from_allocation({**frozen, "aggregator": "fixed_share"})
     with pytest.raises(fs.AllocationRefused, match="missing"):
         fs.from_allocation({"eta": fs.ETA, "share_rate": fs.SHARE_RATE})
+
+
+@pytest.mark.parametrize(
+    "ids,weights,count,squares",
+    [
+        (("b", "a"), [0.5, 0.5], 0, 0.0),
+        (("a", "a"), [0.5, 0.5], 0, 0.0),
+        ((), [], 0, 0.0),
+        (("", "b"), [0.5, 0.5], 0, 0.0),
+        (("a", "b"), [1.0], 0, 0.0),
+        (("a", "b"), [[0.5, 0.5]], 0, 0.0),
+        (("a", "b"), [0.0, 1.0], 0, 0.0),
+        (("a", "b"), [-0.5, 1.5], 0, 0.0),
+        (("a", "b"), [0.25, 0.25], 0, 0.0),
+        (("a", "b"), [math.nan, 0.5], 0, 0.0),
+        (("a", "b"), [math.inf, 0.5], 0, 0.0),
+        (("a", "b"), [0.5, 0.5], -1, 0.0),
+        (("a", "b"), [0.5, 0.5], True, 0.0),
+        (("a", "b"), [0.5, 0.5], 1.5, 0.0),
+        (("a", "b"), [0.5, 0.5], 0, 1.0),
+        (("a", "b"), [0.5, 0.5], 1, -1.0),
+        (("a", "b"), [0.5, 0.5], 1, math.nan),
+        (("a", "b"), [0.5, 0.5], 1, math.inf),
+    ],
+)
+def test_external_allocation_state_refuses_noncanonical_values(
+    ids, weights, count, squares
+) -> None:
+    fs = _module()
+    with pytest.raises(
+        (fs.AllocationRefused, fs.NonFiniteAllocationInput, fs.UnusableLiving)
+    ):
+        fs.FixedShareState(
+            agent_ids=ids,
+            weights=np.asarray(weights),
+            count=count,
+            sum_of_squares=squares,
+        )
+
+
+def test_external_allocation_state_detaches_read_only_weights() -> None:
+    fs = _module()
+    supplied = np.array([0.75, 0.25])
+    state = fs.FixedShareState(
+        agent_ids=("a", "b"), weights=supplied, count=2, sum_of_squares=1.0
+    )
+    supplied[:] = [0.25, 0.75]
+    assert state.weights.tolist() == [0.75, 0.25]
+    assert not state.weights.flags.writeable
+    with pytest.raises(ValueError):
+        state.weights[0] = 0.5
+
+
+def test_started_and_updated_allocation_weights_remain_read_only() -> None:
+    _, aggregator = _aggregator()
+    initial = aggregator.start(("a", "b"))
+    after = aggregator.update(
+        initial,
+        living=("a", "b"),
+        returns=np.zeros(2),
+        recorded=np.zeros(2, dtype=bool),
+        reference=None,
+    )
+    assert not initial.weights.flags.writeable and not after.weights.flags.writeable

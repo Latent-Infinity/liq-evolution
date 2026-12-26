@@ -25,6 +25,7 @@ from .agent_contracts import (
 from .agent_genes import (
     STORAGE_DTYPE,
 )
+from .checkpoint_state import StateRefused
 from .population_state_fields import _PopulationStateFields
 
 
@@ -76,6 +77,8 @@ class _ObservationsMixin(_PopulationStateFields):
                 "reading earned is only known after the bar it was acted on "
                 "over, so this one could not have been"
             )
+        if self._shown_versions != tuple(self._state_versions):
+            raise StateRefused("PROVENANCE")
         missing = tuple(agent_id for agent_id in self._ids if agent_id not in outcomes)
         if missing:
             raise KeyError(
@@ -98,7 +101,10 @@ class _ObservationsMixin(_PopulationStateFields):
         applied = self._update.observe(
             self._learned, standardised, realised, self._forgetting()
         )
+        self._state_versions = [value + 1 for value in self._state_versions]
         self._shown = None
+        self._shown_versions = None
+        self._shown_origin_index = None
         return self._record(as_of, applied)
 
     def _not_finite(self, realised: np.ndarray) -> dict[AgentId, float]:

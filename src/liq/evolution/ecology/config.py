@@ -31,7 +31,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal, get_args
+from typing import Final, Literal
 
 from liq.evolution.ecology.fixed_share import (
     AllocationRefused,
@@ -373,12 +373,25 @@ class TurnoverConfig:
         return index > 0 and index % self.trigger_period == 0
 
 
+def maximum_births(windows: int, turnover: TurnoverConfig) -> int:
+    """The most births any walk of ``windows`` decision points can make.
+
+    Births replace deaths one for one and a shortfall raises, so this is the death bound over
+    the walk. Admission redraws do not add to it: a refused birth is drawn again in place of
+    the same death, so only attempts, not births, multiply by ``admission_redraws + 1``.
+    """
+    return most_deaths_in_any_span(
+        turnover.replacement_count, turnover.trigger_period, windows
+    )
+
+
 #: What the loop does with the population's diversity record: offer it nothing,
 #: the default; or offer it, at every trigger, the agents that trigger's deflation
 #: assessed and the population can describe, and report what it holds
 #: (``liq-docs/plans/oracle-v4-offers-under-no-rule-2026-10-13.md``). Neither is
 #: a niching rule; no value here acts on the living.
 type DiversityRecord = Literal["none", "record_only"]
+_DIVERSITY_RECORDS: Final = ("none", "record_only")
 
 
 @dataclass(frozen=True)
@@ -513,10 +526,10 @@ class EcologyConfig:
                 "implements that, and accepting the setting would record a policy "
                 "in provenance that the run did not follow"
             )
-        if self.diversity_record not in get_args(DiversityRecord.__value__):
+        if self.diversity_record not in _DIVERSITY_RECORDS:
             raise ValueError(
                 f"diversity_record {self.diversity_record!r} is not one of "
-                f"{list(get_args(DiversityRecord.__value__))}"
+                f"{list(_DIVERSITY_RECORDS)}"
             )
         if not self.record_carries_across_segments:
             raise ValueError(

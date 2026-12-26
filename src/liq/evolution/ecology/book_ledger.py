@@ -67,6 +67,10 @@ from liq.evolution.ecology.types import (
     UtcTimestamp,
 )
 
+from .account_factory import AccountBar
+from .checkpoint_state import StateRefused, detach_ledger
+from .native_book import gross as native_gross
+
 __all__ = [
     "TAU_BAR",
     "BarAttribution",
@@ -238,6 +242,10 @@ class BookLedger:
     _last: _Decided = _NOTHING_DECIDED
     _before: _Decided = _NOTHING_DECIDED
 
+    def detached(self) -> BookLedger:
+        """Validate both attribution lags and detach them without repricing a bar."""
+        return detach_ledger(self)
+
     def __post_init__(self) -> None:
         if not 0.0 <= self.band < 1.0:
             raise ValueError(
@@ -284,6 +292,7 @@ class BookLedger:
         weights: ArrayLike,
         permitted: ArrayLike,
         risk: PortfolioRisk,
+        account_bar: AccountBar | None = None,
     ) -> tuple[BookLedger, BookRow]:
         """Attribute the bar just accounted, then net, bound and band the book.
 
@@ -318,7 +327,9 @@ class BookLedger:
                 f"{bar.instrument!r} does not price it"
             )
         held = account.exposures.get(self.instrument, _FLAT)
-        attribution = self._attribute(bar, account, held)
+        if account_bar is not None and account_bar.observation != account:
+            raise StateRefused("STATE")
+        attribution = self._attribute(bar, account, held, account_bar)
         decided = self._net(agent_ids, weights, permitted)
         high_water_mark = max(self.high_water_mark, account.equity)
         book = NettedBook(
@@ -413,7 +424,11 @@ class BookLedger:
         )
 
     def _attribute(
-        self, bar: Bar, account: AccountState, held: float
+        self,
+        bar: Bar,
+        account: AccountState,
+        held: float,
+        account_bar: AccountBar | None = None,
     ) -> BarAttribution:
         """The bar just accounted, in five lines that come to the change in equity.
 
@@ -450,8 +465,12 @@ class BookLedger:
         rebalance = leg(
             before.sent - before.constrained, last.sent - last.constrained
         ) - (sent_cost - constrained_cost)
-        execution = leg(self.held - before.sent, held - last.sent) - (
-            book_cost - sent_cost
+        execution = (
+            leg(self.held - before.sent, held - last.sent) - (book_cost - sent_cost)
+            if account_bar is None
+            else float(native_gross(self, account_bar, bar, tau_bar=TAU_BAR))
+            - leg(before.sent, last.sent)
+            - (book_cost - sent_cost)
         )
         equity_change = account.equity - start
         residual = (

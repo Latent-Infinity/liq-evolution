@@ -97,6 +97,45 @@ class FixedShareState:
     count: int
     sum_of_squares: float
 
+    def __post_init__(self) -> None:
+        """Accept canonical external state without repairing weights or retaining aliases."""
+        ids = self.agent_ids
+        if (
+            type(ids) is not tuple
+            or not ids
+            or any(type(identity) is not str or not identity for identity in ids)
+            or ids != tuple(sorted(set(ids)))
+        ):
+            raise UnusableLiving(
+                "state identities must be unique, nonempty and canonical"
+            )
+        weights = np.asarray(self.weights, dtype=np.float64)
+        if weights.shape != (len(ids),):
+            raise UnusableLiving(
+                "state weights must align with the canonical identities"
+            )
+        if not np.isfinite(weights).all() or not np.all(weights > 0.0):
+            raise NonFiniteAllocationInput("state weights must be finite and positive")
+        if abs(float(np.sum(weights)) - 1.0) > 16 * len(ids) * np.finfo(np.float64).eps:
+            raise AllocationRefused(
+                "state weights are not normalized under the contract bound"
+            )
+        if type(self.count) is not int or self.count < 0:
+            raise AllocationRefused(
+                "state reference count must be a nonnegative integer"
+            )
+        if (
+            not math.isfinite(self.sum_of_squares)
+            or self.sum_of_squares < 0.0
+            or (self.count == 0 and self.sum_of_squares != 0.0)
+        ):
+            raise NonFiniteAllocationInput(
+                "state reference sum of squares is inconsistent"
+            )
+        object.__setattr__(
+            self, "weights", np.frombuffer(weights.tobytes(), dtype=np.float64)
+        )
+
 
 def _ids(living: Sequence[AgentId]) -> tuple[np.ndarray, np.ndarray]:
     """The living as an ascending array, and the order that sorts them."""

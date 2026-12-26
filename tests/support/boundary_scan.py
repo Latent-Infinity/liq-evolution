@@ -29,9 +29,9 @@ What this module decides, in eight scans:
    second evolution engine growing inside the ecology beside the one it is
    supposed to compose with.
 5. No class named `*Archive` is defined here — the same guard, for the archive.
-6. Only the execution adapter reaches `liq.sim` — the same guard again, for the
-   execution model: fill and slippage mechanics are translated in one module,
-   and a second importer is an execution assumption spreading inward.
+6. Only the exact declared execution adapter unit reaches `liq.sim`: the
+   stateless adapter and the three-file native account unit consume the same
+   execution model. An unlisted importer is an execution assumption leaking inward.
 
 The last two look for evolution machinery defined here rather than composed:
 
@@ -54,8 +54,8 @@ second engine nor a hidden provider reach:
 9. Transitive reach. No decision-making module reaches the simulator, the
    evolution engine, the GP stream's descriptor module or its QD orchestrator
    through any chain of first-party imports, not only directly. At full scope,
-   no ecology module but the two that hold the provider (``adapters/liq_sim.py``
-   and ``adapters/__init__.py``) reaches the simulator, the descriptor module or
+   no ecology module but the exact execution adapter unit and its existing
+   package initializer reaches the simulator, the descriptor module or
    the orchestrator, and none but ``adapters/array_genome.py`` reaches the
    engine. **Its limit, stated:** the closure is static, over module files, and
    a green scan does not say a module never loads the simulator at run time.
@@ -196,12 +196,31 @@ BROKER_DISTRIBUTIONS = frozenset(
 GP_EVOLUTION_PACKAGE = "liq.gp.evolution"
 GP_EVOLUTION_IMPORTERS = ("adapters/array_genome.py",)
 
-#: The execution model the ecology acts through rather than reimplements, and the
-#: single module allowed to reach it. A second importer is fill mechanics leaking
-#: out of the one place they are translated, which is how an execution assumption
-#: ends up inside the loop that selects agents.
+#: Exact execution-provider holders: stateless default and the cohesive native
+#: account unit split by construction, execution and validation responsibility.
+#: Unlisted modules remain forbidden, including adapter lookalikes.
 EXECUTION_MODEL_PACKAGE = "liq.sim"
-EXECUTION_MODEL_IMPORTERS = ("adapters/liq_sim.py",)
+EXECUTION_MODEL_IMPORTERS = (
+    "adapters/liq_sim.py",
+    "adapters/native_account.py",
+    "adapters/native_account_state.py",
+    "adapters/native_account_codec.py",
+    "adapters/native_account_bindings.py",
+    "adapters/native_account_execution.py",
+    "adapters/native_account_validation.py",
+    "adapters/native_account_orders.py",
+    "adapters/native_account_factory.py",
+    "adapters/native_account_evidence.py",
+    "adapters/native_account_capture_measure.py",
+)
+
+#: SDK-only transitive membership also includes the native capture and restore stage modules.
+#: Direct SDK imports remain confined to EXECUTION_MODEL_IMPORTERS.
+EXECUTION_MODEL_TRANSITIVE_MEMBERS = (
+    *EXECUTION_MODEL_IMPORTERS,
+    "adapters/native_account_capture.py",
+    "adapters/native_account_restore.py",
+)
 
 #: The archive is composed, never reimplemented, so a class whose name ends
 #: this way inside the ecology is the divergence itself rather than a symptom.
@@ -760,7 +779,7 @@ def decision_making_transitive_reach(
 
 
 def ecology_reach_sources(ecology_root: Path = ECOLOGY_ROOT) -> list[Path]:
-    """The full-scope sources: every ecology module but the two holding the provider.
+    """The full-scope sources exclude only the exact declared provider holders.
 
     The exempt modules are not sources, but the closure still follows them
     when a source names them as a dependency.
@@ -787,8 +806,18 @@ def ecology_transitive_reach(
         for path in sources
         if path.relative_to(ecology_root).as_posix() not in GP_EVOLUTION_IMPORTERS
     ]
+    execution_sources = [
+        path
+        for path in sources
+        if path.relative_to(ecology_root).as_posix()
+        not in EXECUTION_MODEL_TRANSITIVE_MEMBERS
+    ]
+    other_forbidden = tuple(
+        module for module in FULL_SCOPE_FORBIDDEN if module != EXECUTION_MODEL_PACKAGE
+    )
     return sorted(
-        transitive_reach(sources, FULL_SCOPE_FORBIDDEN, src_root)
+        transitive_reach(execution_sources, (EXECUTION_MODEL_PACKAGE,), src_root)
+        + transitive_reach(sources, other_forbidden, src_root)
         + transitive_reach(engine_sources, (GP_EVOLUTION_PACKAGE,), src_root)
     )
 

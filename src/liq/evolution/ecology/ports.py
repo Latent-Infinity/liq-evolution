@@ -169,7 +169,10 @@ class ExecutionSimulator(Protocol):
       was handed out rather than from a provider's private memory.
     """
 
-    cost_scenario_id: CostScenarioId
+    @property
+    def cost_scenario_id(self) -> CostScenarioId:
+        """The cost-book scenario this port charges; read-only, so frozen adapters satisfy it."""
+        ...
 
     def cost_provenance(self) -> CostProvenance:
         """Return what the named scenario effectively charges, as applied here."""

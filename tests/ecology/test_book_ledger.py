@@ -1086,7 +1086,7 @@ def test_the_ledger_state_is_a_plain_frozen_value_with_no_hidden_state() -> None
 
 
 def test_the_decision_reads_no_evaluation_account() -> None:
-    """The ledger is handed the book's account, the weights and the permitted targets only."""
+    """Own book observation, weights, permitted targets and optional native execution evidence."""
     import inspect
 
     parameters = inspect.signature(_ledger().BookLedger.decide).parameters
@@ -1098,7 +1098,11 @@ def test_the_decision_reads_no_evaluation_account() -> None:
         "weights",
         "permitted",
         "risk",
+        "account_bar",
     }
+
+    assert parameters["account_bar"].default is None
+    assert parameters["account_bar"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def _module_tree() -> ast.Module:

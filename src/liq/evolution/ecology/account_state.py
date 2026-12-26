@@ -1,4 +1,6 @@
-from dataclasses import dataclass, field
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from liq.evolution.ecology.driver import WalkReport
@@ -20,6 +22,8 @@ from liq.evolution.ecology.types import (
     _UtcTimestampMixin,
 )
 
+from .account_checkpoint import _validate_account_restore
+from .account_snapshot_capture import AccountSnapshotCapture
 from .accounts import (
     FITNESS,
     FLAT,
@@ -30,6 +34,11 @@ from .accounts import (
     _what_execution_did,
     _what_the_mandate_decided,
 )
+from .checkpoint_state import AccountSnapshot, StateRefused
+
+
+def _detached_state(state: AccountState) -> AccountState:
+    return replace(state, exposures=MappingProxyType(dict(state.exposures)))
 
 
 @dataclass(frozen=True)
@@ -152,6 +161,59 @@ class _EvaluationAccount:
     rejections: list[Rejection] = field(default_factory=list)
     events: list[AccountEvent] = field(default_factory=list)
 
+    def snapshot(
+        self, *, capture: AccountSnapshotCapture | None = None
+    ) -> AccountSnapshot:
+        """Detach account histories and the actual pending target, without advancing it."""
+        del capture  # Normalized accounts own no opaque native fragment encoding.
+        return AccountSnapshot(
+            self.agent.agent_id,
+            self.instrument,
+            self.equity,
+            self.held,
+            self.charged,
+            self.step.snapshot(),
+            self.pending,
+            tuple(_detached_state(state) for state in self.states),
+            tuple(self.fills),
+            tuple(self.rejections),
+            tuple(self.events),
+        )
+
+    @classmethod
+    def restored(
+        cls,
+        saved: AccountSnapshot,
+        *,
+        agent: IntentFormer,
+        sizer: RiskSizer,
+        simulator: ExecutionSimulator,
+        step: DecisionStep | None = None,
+        log: RunLog = SILENT,
+    ) -> _EvaluationAccount:
+        """Validate an account before returning a detached owner with rebound ports."""
+        if saved.agent_id != agent.agent_id or not saved.instrument:
+            raise StateRefused("OWNER")
+        restored_step = _validate_account_restore(saved, step=step, simulator=simulator)
+
+        candidate = cls(
+            agent=agent,
+            instrument=saved.instrument,
+            sizer=sizer,
+            simulator=simulator,
+            equity=saved.equity,
+            log=log,
+            held=saved.held,
+            charged=saved.charged,
+            step=restored_step,
+            pending=saved.pending,
+        )
+        candidate.states = [_detached_state(state) for state in saved.states]
+        candidate.fills = list(saved.fills)
+        candidate.rejections = list(saved.rejections)
+        candidate.events = list(saved.events)
+        return candidate
+
     def _account_for_the_bar(self, bar: Bar, as_of: UtcTimestamp) -> None:
         """Carry into the open, act on last bar's target, carry to the close, publish."""
         self._carry(self.step.previous_close, bar.open)
@@ -236,6 +298,11 @@ class _EvaluationAccount:
     def _form_the_target_the_next_bar_acts_on(
         self, window: BarWindow, published: AccountState
     ) -> None:
+        self.pending = self._size_target(window, published)
+
+    def _size_target(
+        self, window: BarWindow, published: AccountState
+    ) -> PositionTarget | None:
         """
         Ask the agent what it wants, and the mandate what it may have.
 
@@ -251,7 +318,7 @@ class _EvaluationAccount:
             agent_id=self.agent.agent_id,
         )
         self.rejections.extend(sized.rejections)
-        self.pending = sized.target
+        return sized.target
 
     def close(self, as_of: UtcTimestamp) -> None:
         """

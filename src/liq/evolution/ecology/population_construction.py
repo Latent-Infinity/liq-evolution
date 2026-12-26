@@ -38,6 +38,7 @@ from .agent_genes import (
     WEIGHT_PREFIX,
     _gene_layout,
 )
+from .checkpoint_state import validate_population
 from .population_state_fields import _PopulationStateFields
 
 
@@ -107,6 +108,23 @@ class _ConstructionMixin(_PopulationStateFields):
         self._lineage_of = {held.agent_id: _lineage(held) for held in agents}
         self._departed = []
         self._refusals = _a_count(snapshot.admission_refusals)
+        self._provenance_complete = (
+            snapshot.state_versions is not None
+            and snapshot.next_decision_index is not None
+        )
+        self._state_versions = [
+            snapshot.state_versions.get(identity, 0)
+            if snapshot.state_versions is not None
+            else 0
+            for identity in self._ids
+        ]
+        self._next_decision_index = (
+            snapshot.next_decision_index
+            if snapshot.next_decision_index is not None
+            else 0
+        )
+        self._shown_versions = None
+        self._shown_origin_index = None
         self._hold_the_departed(snapshot.departed)
         self._versions = [
             AgentVersions(
@@ -243,6 +261,8 @@ class _ConstructionMixin(_PopulationStateFields):
                 bounds_reached=tuple(
                     one.founding_hold for one in born if one.founding_hold
                 ),
+                state_versions={one.held.agent_id: 0 for one in born},
+                next_decision_index=0,
             )
         )
         founded._refuse_a_start_outside_the_bound(
@@ -300,7 +320,9 @@ class _ConstructionMixin(_PopulationStateFields):
         Returns:
             PopulationState: The same population, mid-walk.
         """
-        return cls(snapshot)
+        candidate = cls(snapshot)
+        validate_population(snapshot)
+        return candidate
 
 
 @dataclass(frozen=True)

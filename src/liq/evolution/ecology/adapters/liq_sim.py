@@ -265,6 +265,18 @@ class LiqSimExecutionAdapter:
             ),
         )
 
+    @property
+    def structural_closing_steps(self) -> int | None:
+        """Most steps a departing account can need to flatten, or ``None`` when unbounded.
+
+        A flat market order activates after ``minimum_delay_bars`` and fills whole, so the
+        account completes then, provided no settlement entry outlives the fill and no short
+        position exists to be rejected on cover. Otherwise no step count is structural.
+        """
+        if self._provider.settlement_days != 0 or self._provider.short_enabled:
+            return None
+        return max(1, self.minimum_delay_bars)
+
     def cost_provenance(self) -> CostProvenance:
         """Return what the named scenario effectively charges, as applied here."""
         return CostProvenance(
@@ -272,6 +284,10 @@ class LiqSimExecutionAdapter:
             effective_round_trip_bps=self._scenario.effective_round_trip_bps,
             hedge_leg=self._scenario.hedge_leg,
         )
+
+    def resolved_provider_config(self) -> ProviderConfig:
+        """Return detached provider metadata resolved from the named scenario."""
+        return self._provider.model_copy(deep=True)
 
     def execute(
         self,

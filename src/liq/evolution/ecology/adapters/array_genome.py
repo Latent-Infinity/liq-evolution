@@ -133,7 +133,7 @@ an empty record of that run by replaying them through the archive's insertion.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import cast
 
@@ -142,7 +142,7 @@ import numpy as np
 from liq.evolution.config import FitnessConfig
 from liq.evolution.ecology import descriptors as declared_axes
 from liq.evolution.ecology import genome_schema
-from liq.evolution.ecology.adapters import archive_codec
+from liq.evolution.ecology.adapters import archive_capture_bound, archive_codec
 from liq.evolution.ecology.agent import (
     ENTRY_THRESHOLD,
     FORGETTING_FACTOR,
@@ -153,6 +153,7 @@ from liq.evolution.ecology.agent import (
     PopulationState,
 )
 from liq.evolution.ecology.agent_genes import MUTATION_SCALE, _gene_layout
+from liq.evolution.ecology.checkpoint_state import ArchiveSnapshot, StateRefused
 from liq.evolution.ecology.config import LearningConfig
 from liq.evolution.ecology.errors import EcologyError, translating
 from liq.evolution.ecology.ports import refuse_an_unanswerable_selection
@@ -306,6 +307,17 @@ class SelectionUnavailable(EcologyError):
     is a condition a turning-over population can reach, not a caller's defect,
     which is why it is an ecology error rather than an argument error.
     """
+
+
+def _detached_entry(entry: ArchiveEntry) -> ArchiveEntry:
+    return replace(
+        entry,
+        genome=replace(entry.genome, genes=MappingProxyType(dict(entry.genome.genes))),
+        descriptor=replace(
+            entry.descriptor, values=MappingProxyType(dict(entry.descriptor.values))
+        ),
+        objectives=MappingProxyType(dict(entry.objectives)),
+    )
 
 
 @dataclass
@@ -615,6 +627,21 @@ class ArrayGenomePopulation:
                 figures than the archive has directions. An entry out of the
                 unit interval, or not a number, is not raised: it is excluded.
         """
+        coordinates = self._entry_coordinates(entry)
+        try:
+            return self.archive.insert(
+                entry,
+                tuple(entry.objectives[name] for name in sorted(entry.objectives)),
+                coordinates,
+            )
+        except ValueError:
+            # The archive refuses a coordinate outside its declared bounds,
+            # NaN included, before it places anything: an exclusion.
+            self._excluded.append(entry)
+            return False
+
+    def _entry_coordinates(self, entry: ArchiveEntry) -> tuple[float, ...]:
+        """Validate vocabulary and shape without offering or binning an entry."""
         if entry.descriptor.schema_version != self.descriptor_schema_version:
             raise ValueError(
                 f"an entry described in {entry.descriptor.schema_version!r} "
@@ -633,17 +660,7 @@ class ArrayGenomePopulation:
                 f"compared under {len(self.archive.objective_directions)} "
                 "direction(s)"
             )
-        try:
-            return self.archive.insert(
-                entry,
-                tuple(entry.objectives[name] for name in sorted(entry.objectives)),
-                tuple(entry.descriptor.values[axis] for axis in axes),
-            )
-        except ValueError:
-            # The archive refuses a coordinate outside its declared bounds,
-            # NaN included, before it places anything: an exclusion.
-            self._excluded.append(entry)
-            return False
+        return tuple(entry.descriptor.values[axis] for axis in axes)
 
     def recorded(self) -> tuple[ArchiveEntry, ...]:
         """Return the entries the platform's archive currently holds."""
@@ -707,6 +724,44 @@ class ArrayGenomePopulation:
             descriptor_schema_version=self.descriptor_schema_version,
             axes=self._axes,
         )
+
+    def snapshot_ascii_bound(self, run_id: str) -> int:
+        """Pre-count the paused archive's retained ASCII entries without encoding."""
+        return archive_capture_bound.snapshot_ascii_bound(
+            self.archive,
+            run_id=run_id,
+            descriptor_schema_version=self.descriptor_schema_version,
+            axes=self._axes,
+        )
+
+    def snapshot(self, run_id: str) -> ArchiveSnapshot:
+        """Capture both accepted cells and detached excluded-entry diagnostics."""
+        return ArchiveSnapshot(
+            self.persisted(run_id),
+            tuple(_detached_entry(entry) for entry in self._excluded),
+        )
+
+    def restore_snapshot(self, saved: ArchiveSnapshot, run_id: str) -> None:
+        """Install only a fully validated detached archive into an empty owner."""
+        if self.archive.filled_bins or self._excluded:
+            raise StateRefused("STATE")
+        candidate = type(self)(
+            state=self.state,
+            descriptor_schema_version=self.descriptor_schema_version,
+            descriptors=self.descriptors,
+            descriptor_bins=self.descriptor_bins,
+        )
+        candidate.restore(saved.payload, run_id)
+        for entry in saved.excluded:
+            detached = _detached_entry(entry)
+            coordinates = candidate._entry_coordinates(detached)
+            try:
+                candidate.archive.cell_of(coordinates)
+            except ValueError:
+                candidate._excluded.append(detached)
+            else:
+                raise StateRefused("STATE")
+        self.archive, self._excluded = candidate.archive, candidate._excluded
 
     def restore(self, payload: RecordPayload, run_id: str) -> None:
         """Replay ``payload`` into the empty platform archive, for restart of ``run_id``.
