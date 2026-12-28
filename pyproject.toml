@@ -30,7 +30,7 @@ dependencies = [
     "liq-sim>=0.1.1",
     "liq-features>=0.1.1",
     "liq-signals>=0.1.1",
-    "liq-ta>=0.1.1",
+    "liq-ta>=0.2.0",
     "numpy>=2.0",
     "polars>=0.20",
     "polars>=2; python_version >= '3.15'",
